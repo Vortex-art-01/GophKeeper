@@ -95,7 +95,7 @@ func (v *fieldValues) create(ctx context.Context, con *console, kind secret.Kind
 
 	switch {
 	case v.file != "":
-		if err := setFile(con, payload, v.file); err != nil {
+		if err := setFile(ctx, con, payload, v.file); err != nil {
 			return content, err
 		}
 
@@ -161,7 +161,7 @@ func (v *fieldValues) update(ctx context.Context, con *console, content *secret.
 	}
 
 	if v.file != "" {
-		if err := setFile(con, content.Payload, v.file); err != nil {
+		if err := setFile(ctx, con, content.Payload, v.file); err != nil {
 			return err
 		}
 	}
@@ -214,8 +214,8 @@ func askField(ctx context.Context, con *console, field secret.Field) (string, er
 }
 
 // setFile заполняет запись содержимым файла.
-func setFile(con *console, payload secret.Payload, path string) error {
-	content, err := con.readFile(path)
+func setFile(ctx context.Context, con *console, payload secret.Payload, path string) error {
+	content, err := con.readFile(ctx, path)
 	if err != nil {
 		return err
 	}

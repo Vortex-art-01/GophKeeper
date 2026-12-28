@@ -54,13 +54,20 @@ func Run(ctx context.Context, v *vault.Vault, opts Options) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	m := newModel(ctx, v, opts.Offline)
+	input := opts.Input
+	if input == nil {
+		terminal, restore, err := terminalInput()
+		if err != nil {
+			return fmt.Errorf("не удалось подготовить терминал: %w", err)
+		}
+		defer restore()
 
-	programOptions := []tea.ProgramOption{tea.WithContext(ctx), tea.WithoutSignalHandler()}
-	if opts.Input != nil {
-		programOptions = append(programOptions, tea.WithInput(opts.Input))
+		input = terminal
 	}
 
+	m := newModel(ctx, v, opts.Offline)
+
+	programOptions := []tea.ProgramOption{tea.WithContext(ctx), tea.WithoutSignalHandler(), tea.WithInput(input)}
 	if opts.Output != nil {
 		programOptions = append(programOptions, tea.WithOutput(opts.Output))
 	}

@@ -7,11 +7,17 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
+	"github.com/Vortex-art-01/GophKeeper/internal/client/remote"
 	"github.com/Vortex-art-01/GophKeeper/internal/secret"
+	"github.com/Vortex-art-01/GophKeeper/internal/server/servertest"
 )
 
 // terminal возвращает консоль, за которой сидит человек: typed — то, что он
@@ -166,21 +172,165 @@ func TestConfirm(t *testing.T) {
 	}
 }
 
-// TestInterrupt проверяет, что Ctrl+C действует, пока программа ждёт ответа.
-func TestInterrupt(t *testing.T) {
-	silent, _ := io.Pipe() // пользователь ничего не вводит
+// questions — все способы получить ответ пользователя.
+var questions = map[string]func(ctx context.Context, con *console) (string, error){
+	"ask":     func(ctx context.Context, con *console) (string, error) { return con.ask(ctx, "Логин") },
+	"askText": func(ctx context.Context, con *console) (string, error) { return con.askText(ctx, "Текст") },
+	"askHidden": func(ctx context.Context, con *console) (string, error) {
+		answer, err := con.askHidden(ctx, "Пароль")
 
-	con, _ := terminal("")
-	con.in = bufio.NewReader(silent)
+		return string(answer), err
+	},
+	"readFile": func(ctx context.Context, con *console) (string, error) {
+		content, err := con.readFile(ctx, "-")
+
+		return string(content), err
+	},
+}
+
+// readerFunc — ввод, который читает функция.
+type readerFunc func(p []byte) (int, error)
+
+func (read readerFunc) Read(p []byte) (int, error) { return read(p) }
+
+// TestInterrupt проверяет, что Ctrl+C действует, пока программа ждёт ответа. Само
+// чтение прервать нельзя, поэтому начинать после него другое программа не должна:
+// оба читали бы один и тот же ввод.
+func TestInterrupt(t *testing.T) {
+	for name, question := range questions {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var reads atomic.Int32
+
+				// Пользователь ничего не вводит, а через секунду нажимает Ctrl+C.
+				testEnd := make(chan struct{})
+				defer close(testEnd)
+
+				ctx, cancel := context.WithCancel(t.Context())
+				time.AfterFunc(time.Second, cancel)
+
+				con := newScript(ctx, readerFunc(func([]byte) (int, error) {
+					reads.Add(1)
+					<-testEnd
+
+					return 0, io.EOF
+				}))
+
+				if _, err := question(ctx, con); !errors.Is(err, context.Canceled) {
+					t.Errorf("%s() = %v, want context.Canceled", name, err)
+				}
+
+				for next, question := range questions {
+					if _, err := question(ctx, con); !errors.Is(err, context.Canceled) {
+						t.Errorf("%s() after the interrupt = %v, want context.Canceled", next, err)
+					}
+				}
+
+				synctest.Wait()
+
+				if n := reads.Load(); n != 1 {
+					t.Errorf("the input is read by %d goroutines at once, want 1", n)
+				}
+			})
+		})
+	}
+}
+
+// TestInterruptedAnswer проверяет, что недописанный ответ не считается готовым. По
+// Ctrl+C ввод заканчивается чуть раньше, чем приходит сигнал.
+func TestInterruptedAnswer(t *testing.T) {
+	const unfinished = "недопис"
+
+	tests := []struct {
+		name   string
+		signal time.Duration // через сколько после конца ввода приходит сигнал; 0 — его нет
+		want   error
+	}{
+		{name: "сигнал опоздал", signal: 10 * time.Millisecond, want: context.Canceled},
+		{name: "ввод закончился сам"},
+	}
+
+	for _, tt := range tests {
+		for name, question := range questions {
+			t.Run(tt.name+"/"+name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+
+					end := func() {
+						if tt.signal > 0 {
+							time.AfterFunc(tt.signal, cancel)
+						}
+					}
+
+					con := newScript(ctx, io.MultiReader(strings.NewReader(unfinished), readerFunc(func([]byte) (int, error) {
+						end()
+
+						return 0, io.EOF
+					})))
+
+					if name == "askHidden" {
+						con.readHidden = func(context.Context) ([]byte, error) {
+							end()
+
+							return []byte(unfinished), nil
+						}
+					}
+
+					got, err := question(ctx, con)
+					if !errors.Is(err, tt.want) {
+						t.Fatalf("%s() = %q, %v; want error %v", name, got, err, tt.want)
+					}
+
+					if tt.want == nil && got != unfinished {
+						t.Errorf("%s() = %q, want %q", name, got, unfinished)
+					}
+				})
+			})
+		}
+	}
+}
+
+// newScript возвращает консоль команды, которой ответы передаёт скрипт.
+func newScript(ctx context.Context, in io.Reader) *console {
+	cmd := &cobra.Command{}
+	cmd.SetContext(ctx)
+	cmd.SetIn(in)
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+
+	return newConsole(cmd)
+}
+
+// TestInterruptedSync проверяет, что пользователь узнаёт о сохранённом изменении,
+// даже если прервал его отправку на сервер.
+func TestInterruptedSync(t *testing.T) {
+	srv := servertest.Start(t)
+
+	manager, err := (&app{dataDir: t.TempDir()}).manager()
+	if err != nil {
+		t.Fatalf("manager() returned error: %v", err)
+	}
+
+	v, err := manager.Register(t.Context(), remote.Options{Address: srv.Address, Insecure: true}, "alice", []byte("correct horse"))
+	if err != nil {
+		t.Fatalf("Register() returned error: %v", err)
+	}
+	defer v.Close()
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	if _, err := con.ask(ctx, "Логин"); !errors.Is(err, context.Canceled) {
-		t.Errorf("ask() = %v, want context.Canceled", err)
+	con, screen := terminal("")
+	s := &session{console: con, vault: v}
+
+	if err := s.saved(ctx, "Запись «%s» удалена", "GitHub"); !errors.Is(err, context.Canceled) {
+		t.Errorf("saved() = %v, want context.Canceled", err)
 	}
 
-	if _, err := con.askText(ctx, "Текст"); !errors.Is(err, context.Canceled) {
-		t.Errorf("askText() = %v, want context.Canceled", err)
+	for _, want := range []string{"Запись «GitHub» удалена\n", "только на этом устройстве"} {
+		if !strings.Contains(screen.String(), want) {
+			t.Errorf("screen = %q, want %q", screen, want)
+		}
 	}
 }

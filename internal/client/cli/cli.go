@@ -183,17 +183,16 @@ func (s *session) sync(ctx context.Context) error {
 	return nil
 }
 
-// saved сообщает об изменении и отправляет его на сервер.
+// saved отправляет изменение на сервер и сообщает о нём. На этом устройстве оно уже
+// сохранено, поэтому сказать о нём нужно, даже если отправку прервали.
 func (s *session) saved(ctx context.Context, format string, args ...any) error {
-	if err := s.sync(ctx); err != nil {
-		return err
-	}
+	err := s.sync(ctx)
 
 	fmt.Fprintf(s.out, format+"\n", args...)
 
-	if s.offline {
+	if s.offline || err != nil {
 		s.note("Изменение есть только на этом устройстве, на сервер оно попадёт при следующей синхронизации")
 	}
 
-	return nil
+	return err
 }
