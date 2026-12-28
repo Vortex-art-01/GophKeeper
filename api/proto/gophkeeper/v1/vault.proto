@@ -1,0 +1,132 @@
+syntax = "proto3";
+
+package gophkeeper.v1;
+
+import "google/api/annotations.proto";
+import "google/protobuf/timestamp.proto";
+import "protoc-gen-openapiv2/options/annotations.proto";
+
+option go_package = "github.com/Vortex-art-01/GophKeeper/internal/proto/gophkeeper/v1;gophkeeperv1";
+
+// VaultService хранит зашифрованные записи пользователя и помогает его клиентам
+// держать копии одинаковыми.
+//
+// У каждого пользователя есть счётчик ревизий. Любое изменение записи, в том
+// числе удаление, увеличивает счётчик и присваивает записи новое значение,
+// поэтому клиенту для синхронизации достаточно помнить последнюю увиденную
+// ревизию. Все методы требуют токен сессии и работают только с записями его
+// владельца.
+service VaultService {
+  // ListChanges возвращает записи, изменённые после указанной ревизии, в порядке
+  // возрастания ревизий. Удалённые записи приходят с признаком deleted.
+  rpc ListChanges(ListChangesRequest) returns (ListChangesResponse) {
+    option (google.api.http) = {get: "/v1/records"};
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {summary: "Изменения после ревизии"};
+  }
+
+  // GetRecord возвращает запись по идентификатору. Удалённую запись он тоже
+  // возвращает — с признаком deleted и без содержимого.
+  rpc GetRecord(GetRecordRequest) returns (GetRecordResponse) {
+    option (google.api.http) = {get: "/v1/records/{id}"};
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {summary: "Запись по идентификатору"};
+  }
+
+  // PutRecord создаёт запись или заменяет её содержимое. Если на сервере уже
+  // другая ревизия, запись не меняется, а ответ — ABORTED: клиент должен забрать
+  // новую версию и разрешить конфликт.
+  rpc PutRecord(PutRecordRequest) returns (PutRecordResponse) {
+    option (google.api.http) = {
+      put: "/v1/records/{id}"
+      body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {summary: "Создание или изменение записи"};
+  }
+
+  // DeleteRecord удаляет запись: содержимое стирается, остаётся отметка об
+  // удалении, по которой о нём узнают остальные клиенты. Ревизия проверяется так
+  // же, как в PutRecord.
+  rpc DeleteRecord(DeleteRecordRequest) returns (DeleteRecordResponse) {
+    option (google.api.http) = {delete: "/v1/records/{id}"};
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {summary: "Удаление записи"};
+  }
+}
+
+// Record — запись в том виде, в каком её хранит сервер. Тип, название и
+// метаинформация лежат внутри payload, серверу они не видны.
+message Record {
+  // Идентификатор записи — UUID, который выбирает клиент.
+  string id = 1;
+  // Ревизия, на которой запись изменилась последний раз.
+  int64 revision = 2;
+  // Запись удалена.
+  bool deleted = 3;
+  // Зашифрованное содержимое. У удалённой записи пустое.
+  bytes payload = 4;
+  // Время последнего изменения по часам сервера.
+  google.protobuf.Timestamp updated_at = 5;
+}
+
+// ListChangesRequest — запрос изменений.
+message ListChangesRequest {
+  // Последняя ревизия, которую клиент уже видел; 0 — вернуть всё.
+  int64 since_revision = 1;
+  // Наибольшее число записей в ответе; 0 — на усмотрение сервера.
+  int32 page_size = 2;
+}
+
+// ListChangesResponse — страница изменений.
+message ListChangesResponse {
+  // Изменённые записи.
+  repeated Record records = 1;
+  // Ревизия, с которой нужно запросить следующую страницу.
+  int64 next_revision = 2;
+  // Остались ли ещё изменения.
+  bool has_more = 3;
+}
+
+// GetRecordRequest — запрос записи.
+message GetRecordRequest {
+  // Идентификатор записи.
+  string id = 1;
+}
+
+// GetRecordResponse — найденная запись.
+message GetRecordResponse {
+  // Запись.
+  Record record = 1;
+}
+
+// PutRecordRequest — новое содержимое записи.
+message PutRecordRequest {
+  // Идентификатор записи — UUID.
+  string id = 1;
+  // Ревизия, на основе которой клиент сделал изменение; 0 — записи на сервере
+  // ещё нет.
+  int64 base_revision = 2;
+  // Зашифрованное содержимое.
+  bytes payload = 3;
+}
+
+// PutRecordResponse — результат сохранения.
+message PutRecordResponse {
+  // Ревизия, присвоенная записи.
+  int64 revision = 1;
+  // Время изменения по часам сервера.
+  google.protobuf.Timestamp updated_at = 2;
+}
+
+// DeleteRecordRequest — запрос на удаление записи.
+message DeleteRecordRequest {
+  // Идентификатор записи.
+  string id = 1;
+  // Ревизия, которую клиент видел последней.
+  int64 base_revision = 2;
+}
+
+// DeleteRecordResponse — результат удаления.
+message DeleteRecordResponse {
+  // Ревизия, присвоенная отметке об удалении.
+  int64 revision = 1;
+  // Время удаления по часам сервера.
+  google.protobuf.Timestamp updated_at = 2;
+}

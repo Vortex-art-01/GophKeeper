@@ -1,0 +1,167 @@
+syntax = "proto3";
+
+package gophkeeper.v1;
+
+import "google/api/annotations.proto";
+import "google/protobuf/timestamp.proto";
+import "protoc-gen-openapiv2/options/annotations.proto";
+
+option go_package = "github.com/Vortex-art-01/GophKeeper/internal/proto/gophkeeper/v1;gophkeeperv1";
+option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
+  info: {
+    title: "GophKeeper API"
+    version: "1.0"
+    description: "Протокол взаимодействия клиента и сервера менеджера паролей GophKeeper.\n\nОсновной транспорт — gRPC. Те же методы доступны как REST/JSON: их и описывает этот документ.\n\nДанные шифрует клиент: мастер-пароль и ключ хранилища сервер не получает, поля auth_key, wrapped_vault_key и payload для него — непрозрачные байты. В JSON такие поля кодируются в base64, а числа int64 — строками."
+  }
+  schemes: HTTPS
+  schemes: HTTP
+  consumes: "application/json"
+  produces: "application/json"
+  security_definitions: {
+    security: {
+      key: "Bearer"
+      value: {
+        type: TYPE_API_KEY
+        in: IN_HEADER
+        name: "Authorization"
+        description: "Токен сессии в виде: Bearer <token>. Его возвращают методы регистрации и входа."
+      }
+    }
+  }
+  security: {
+    security_requirement: {
+      key: "Bearer"
+      value: {}
+    }
+  }
+};
+
+// AuthService регистрирует пользователей, открывает и закрывает сессии.
+//
+// Мастер-пароль сервер не получает. Клиент выводит из него два независимых
+// ключа: ключ аутентификации отправляет серверу вместо пароля, а ключом обёртки
+// шифрует случайный ключ хранилища.
+service AuthService {
+  // GetKDFParams возвращает параметры, с которыми клиент выводит ключи из
+  // мастер-пароля. Для незнакомого логина ответ выглядит так же, как для
+  // существующего, поэтому наличие учётной записи по нему не узнать.
+  rpc GetKDFParams(GetKDFParamsRequest) returns (GetKDFParamsResponse) {
+    option (google.api.http) = {
+      post: "/v1/auth/kdf-params"
+      body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Параметры вывода ключей"
+      security: {}
+    };
+  }
+
+  // Register создаёт учётную запись и сразу открывает сессию. Если логин занят,
+  // возвращает ALREADY_EXISTS.
+  rpc Register(RegisterRequest) returns (RegisterResponse) {
+    option (google.api.http) = {
+      post: "/v1/auth/register"
+      body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Регистрация"
+      security: {}
+    };
+  }
+
+  // Login открывает сессию по логину и ключу аутентификации. Неизвестный логин и
+  // неверный ключ неразличимы: в обоих случаях ответ — UNAUTHENTICATED. Слишком
+  // частые попытки отклоняются с RESOURCE_EXHAUSTED.
+  rpc Login(LoginRequest) returns (LoginResponse) {
+    option (google.api.http) = {
+      post: "/v1/auth/login"
+      body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Вход"
+      security: {}
+    };
+  }
+
+  // Logout закрывает сессию, токеном которой подписан запрос.
+  rpc Logout(LogoutRequest) returns (LogoutResponse) {
+    option (google.api.http) = {
+      post: "/v1/auth/logout"
+      body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {summary: "Выход"};
+  }
+}
+
+// KDFParams — параметры функции Argon2id, которой клиент растягивает
+// мастер-пароль.
+message KDFParams {
+  // Случайная соль пользователя, не короче 16 байт.
+  bytes salt = 1;
+  // Число проходов.
+  uint32 time = 2;
+  // Объём памяти в КиБ.
+  uint32 memory_kib = 3;
+  // Число потоков.
+  uint32 threads = 4;
+}
+
+// Session — открытая сессия пользователя.
+message Session {
+  // Токен, который клиент передаёт в метаданных authorization: Bearer <token>.
+  string token = 1;
+  // Момент, после которого токен перестанет действовать.
+  google.protobuf.Timestamp expires_at = 2;
+}
+
+// GetKDFParamsRequest — запрос параметров вывода ключей.
+message GetKDFParamsRequest {
+  // Логин пользователя. Регистр букв не важен.
+  string login = 1;
+}
+
+// GetKDFParamsResponse — параметры вывода ключей.
+message GetKDFParamsResponse {
+  // Параметры, выбранные клиентом при регистрации.
+  KDFParams kdf = 1;
+}
+
+// RegisterRequest — данные новой учётной записи.
+message RegisterRequest {
+  // Логин пользователя. Регистр букв не важен.
+  string login = 1;
+  // Ключ аутентификации, выведенный из мастер-пароля, 32 байта.
+  bytes auth_key = 2;
+  // Параметры, с которыми выведен ключ. Сервер вернёт их при следующем входе.
+  KDFParams kdf = 3;
+  // Ключ хранилища, зашифрованный ключом обёртки.
+  bytes wrapped_vault_key = 4;
+}
+
+// RegisterResponse — результат регистрации.
+message RegisterResponse {
+  // Сессия нового пользователя.
+  Session session = 1;
+}
+
+// LoginRequest — данные для входа.
+message LoginRequest {
+  // Логин пользователя. Регистр букв не важен.
+  string login = 1;
+  // Ключ аутентификации, выведенный из мастер-пароля, 32 байта.
+  bytes auth_key = 2;
+}
+
+// LoginResponse — результат входа.
+message LoginResponse {
+  // Открытая сессия.
+  Session session = 1;
+  // Ключ хранилища, зашифрованный ключом обёртки.
+  bytes wrapped_vault_key = 2;
+}
+
+// LogoutRequest — запрос на закрытие текущей сессии.
+message LogoutRequest {}
+
+// LogoutResponse — пустой ответ: сессия закрыта.
+message LogoutResponse {}

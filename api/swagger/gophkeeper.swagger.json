@@ -1,0 +1,604 @@
+{
+  "swagger": "2.0",
+  "info": {
+    "title": "GophKeeper API",
+    "description": "Протокол взаимодействия клиента и сервера менеджера паролей GophKeeper.\n\nОсновной транспорт — gRPC. Те же методы доступны как REST/JSON: их и описывает этот документ.\n\nДанные шифрует клиент: мастер-пароль и ключ хранилища сервер не получает, поля auth_key, wrapped_vault_key и payload для него — непрозрачные байты. В JSON такие поля кодируются в base64, а числа int64 — строками.",
+    "version": "1.0"
+  },
+  "tags": [
+    {
+      "name": "AuthService",
+      "description": "AuthService регистрирует пользователей, открывает и закрывает сессии.\n\nМастер-пароль сервер не получает. Клиент выводит из него два независимых\nключа: ключ аутентификации отправляет серверу вместо пароля, а ключом обёртки\nшифрует случайный ключ хранилища."
+    },
+    {
+      "name": "VaultService",
+      "description": "VaultService хранит зашифрованные записи пользователя и помогает его клиентам\nдержать копии одинаковыми.\n\nУ каждого пользователя есть счётчик ревизий. Любое изменение записи, в том\nчисле удаление, увеличивает счётчик и присваивает записи новое значение,\nпоэтому клиенту для синхронизации достаточно помнить последнюю увиденную\nревизию. Все методы требуют токен сессии и работают только с записями его\nвладельца."
+    }
+  ],
+  "schemes": [
+    "https",
+    "http"
+  ],
+  "consumes": [
+    "application/json"
+  ],
+  "produces": [
+    "application/json"
+  ],
+  "paths": {
+    "/v1/auth/kdf-params": {
+      "post": {
+        "summary": "Параметры вывода ключей",
+        "operationId": "AuthService_GetKDFParams",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1GetKDFParamsResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "description": "GetKDFParamsRequest — запрос параметров вывода ключей.",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1GetKDFParamsRequest"
+            }
+          }
+        ],
+        "tags": [
+          "AuthService"
+        ],
+        "security": []
+      }
+    },
+    "/v1/auth/login": {
+      "post": {
+        "summary": "Вход",
+        "operationId": "AuthService_Login",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1LoginResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "description": "LoginRequest — данные для входа.",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1LoginRequest"
+            }
+          }
+        ],
+        "tags": [
+          "AuthService"
+        ],
+        "security": []
+      }
+    },
+    "/v1/auth/logout": {
+      "post": {
+        "summary": "Выход",
+        "operationId": "AuthService_Logout",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1LogoutResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "description": "LogoutRequest — запрос на закрытие текущей сессии.",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1LogoutRequest"
+            }
+          }
+        ],
+        "tags": [
+          "AuthService"
+        ]
+      }
+    },
+    "/v1/auth/register": {
+      "post": {
+        "summary": "Регистрация",
+        "operationId": "AuthService_Register",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1RegisterResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "description": "RegisterRequest — данные новой учётной записи.",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1RegisterRequest"
+            }
+          }
+        ],
+        "tags": [
+          "AuthService"
+        ],
+        "security": []
+      }
+    },
+    "/v1/records": {
+      "get": {
+        "summary": "Изменения после ревизии",
+        "operationId": "VaultService_ListChanges",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListChangesResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "sinceRevision",
+            "description": "Последняя ревизия, которую клиент уже видел; 0 — вернуть всё.",
+            "in": "query",
+            "required": false,
+            "type": "string",
+            "format": "int64"
+          },
+          {
+            "name": "pageSize",
+            "description": "Наибольшее число записей в ответе; 0 — на усмотрение сервера.",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          }
+        ],
+        "tags": [
+          "VaultService"
+        ]
+      }
+    },
+    "/v1/records/{id}": {
+      "get": {
+        "summary": "Запись по идентификатору",
+        "operationId": "VaultService_GetRecord",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1GetRecordResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "description": "Идентификатор записи.",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "VaultService"
+        ]
+      },
+      "delete": {
+        "summary": "Удаление записи",
+        "operationId": "VaultService_DeleteRecord",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1DeleteRecordResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "description": "Идентификатор записи.",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "baseRevision",
+            "description": "Ревизия, которую клиент видел последней.",
+            "in": "query",
+            "required": false,
+            "type": "string",
+            "format": "int64"
+          }
+        ],
+        "tags": [
+          "VaultService"
+        ]
+      },
+      "put": {
+        "summary": "Создание или изменение записи",
+        "operationId": "VaultService_PutRecord",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1PutRecordResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "description": "Идентификатор записи — UUID.",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/VaultServicePutRecordBody"
+            }
+          }
+        ],
+        "tags": [
+          "VaultService"
+        ]
+      }
+    }
+  },
+  "definitions": {
+    "VaultServicePutRecordBody": {
+      "type": "object",
+      "properties": {
+        "baseRevision": {
+          "type": "string",
+          "format": "int64",
+          "description": "Ревизия, на основе которой клиент сделал изменение; 0 — записи на сервере\nещё нет."
+        },
+        "payload": {
+          "type": "string",
+          "format": "byte",
+          "description": "Зашифрованное содержимое."
+        }
+      },
+      "description": "PutRecordRequest — новое содержимое записи."
+    },
+    "protobufAny": {
+      "type": "object",
+      "properties": {
+        "@type": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "rpcStatus": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "message": {
+          "type": "string"
+        },
+        "details": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/protobufAny"
+          }
+        }
+      }
+    },
+    "v1DeleteRecordResponse": {
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "string",
+          "format": "int64",
+          "description": "Ревизия, присвоенная отметке об удалении."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Время удаления по часам сервера."
+        }
+      },
+      "description": "DeleteRecordResponse — результат удаления."
+    },
+    "v1GetKDFParamsRequest": {
+      "type": "object",
+      "properties": {
+        "login": {
+          "type": "string",
+          "description": "Логин пользователя. Регистр букв не важен."
+        }
+      },
+      "description": "GetKDFParamsRequest — запрос параметров вывода ключей."
+    },
+    "v1GetKDFParamsResponse": {
+      "type": "object",
+      "properties": {
+        "kdf": {
+          "$ref": "#/definitions/v1KDFParams",
+          "description": "Параметры, выбранные клиентом при регистрации."
+        }
+      },
+      "description": "GetKDFParamsResponse — параметры вывода ключей."
+    },
+    "v1GetRecordResponse": {
+      "type": "object",
+      "properties": {
+        "record": {
+          "$ref": "#/definitions/v1Record",
+          "description": "Запись."
+        }
+      },
+      "description": "GetRecordResponse — найденная запись."
+    },
+    "v1KDFParams": {
+      "type": "object",
+      "properties": {
+        "salt": {
+          "type": "string",
+          "format": "byte",
+          "description": "Случайная соль пользователя, не короче 16 байт."
+        },
+        "time": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Число проходов."
+        },
+        "memoryKib": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Объём памяти в КиБ."
+        },
+        "threads": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Число потоков."
+        }
+      },
+      "description": "KDFParams — параметры функции Argon2id, которой клиент растягивает\nмастер-пароль."
+    },
+    "v1ListChangesResponse": {
+      "type": "object",
+      "properties": {
+        "records": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1Record"
+          },
+          "description": "Изменённые записи."
+        },
+        "nextRevision": {
+          "type": "string",
+          "format": "int64",
+          "description": "Ревизия, с которой нужно запросить следующую страницу."
+        },
+        "hasMore": {
+          "type": "boolean",
+          "description": "Остались ли ещё изменения."
+        }
+      },
+      "description": "ListChangesResponse — страница изменений."
+    },
+    "v1LoginRequest": {
+      "type": "object",
+      "properties": {
+        "login": {
+          "type": "string",
+          "description": "Логин пользователя. Регистр букв не важен."
+        },
+        "authKey": {
+          "type": "string",
+          "format": "byte",
+          "description": "Ключ аутентификации, выведенный из мастер-пароля, 32 байта."
+        }
+      },
+      "description": "LoginRequest — данные для входа."
+    },
+    "v1LoginResponse": {
+      "type": "object",
+      "properties": {
+        "session": {
+          "$ref": "#/definitions/v1Session",
+          "description": "Открытая сессия."
+        },
+        "wrappedVaultKey": {
+          "type": "string",
+          "format": "byte",
+          "description": "Ключ хранилища, зашифрованный ключом обёртки."
+        }
+      },
+      "description": "LoginResponse — результат входа."
+    },
+    "v1LogoutRequest": {
+      "type": "object",
+      "description": "LogoutRequest — запрос на закрытие текущей сессии."
+    },
+    "v1LogoutResponse": {
+      "type": "object",
+      "description": "LogoutResponse — пустой ответ: сессия закрыта."
+    },
+    "v1PutRecordResponse": {
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "string",
+          "format": "int64",
+          "description": "Ревизия, присвоенная записи."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Время изменения по часам сервера."
+        }
+      },
+      "description": "PutRecordResponse — результат сохранения."
+    },
+    "v1Record": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Идентификатор записи — UUID, который выбирает клиент."
+        },
+        "revision": {
+          "type": "string",
+          "format": "int64",
+          "description": "Ревизия, на которой запись изменилась последний раз."
+        },
+        "deleted": {
+          "type": "boolean",
+          "description": "Запись удалена."
+        },
+        "payload": {
+          "type": "string",
+          "format": "byte",
+          "description": "Зашифрованное содержимое. У удалённой записи пустое."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Время последнего изменения по часам сервера."
+        }
+      },
+      "description": "Record — запись в том виде, в каком её хранит сервер. Тип, название и\nметаинформация лежат внутри payload, серверу они не видны."
+    },
+    "v1RegisterRequest": {
+      "type": "object",
+      "properties": {
+        "login": {
+          "type": "string",
+          "description": "Логин пользователя. Регистр букв не важен."
+        },
+        "authKey": {
+          "type": "string",
+          "format": "byte",
+          "description": "Ключ аутентификации, выведенный из мастер-пароля, 32 байта."
+        },
+        "kdf": {
+          "$ref": "#/definitions/v1KDFParams",
+          "description": "Параметры, с которыми выведен ключ. Сервер вернёт их при следующем входе."
+        },
+        "wrappedVaultKey": {
+          "type": "string",
+          "format": "byte",
+          "description": "Ключ хранилища, зашифрованный ключом обёртки."
+        }
+      },
+      "description": "RegisterRequest — данные новой учётной записи."
+    },
+    "v1RegisterResponse": {
+      "type": "object",
+      "properties": {
+        "session": {
+          "$ref": "#/definitions/v1Session",
+          "description": "Сессия нового пользователя."
+        }
+      },
+      "description": "RegisterResponse — результат регистрации."
+    },
+    "v1Session": {
+      "type": "object",
+      "properties": {
+        "token": {
+          "type": "string",
+          "description": "Токен, который клиент передаёт в метаданных authorization: Bearer \u003ctoken\u003e."
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Момент, после которого токен перестанет действовать."
+        }
+      },
+      "description": "Session — открытая сессия пользователя."
+    }
+  },
+  "securityDefinitions": {
+    "Bearer": {
+      "type": "apiKey",
+      "description": "Токен сессии в виде: Bearer \u003ctoken\u003e. Его возвращают методы регистрации и входа.",
+      "name": "Authorization",
+      "in": "header"
+    }
+  },
+  "security": [
+    {
+      "Bearer": []
+    }
+  ]
+}
