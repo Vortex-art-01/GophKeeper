@@ -143,7 +143,7 @@ func TestNewAndExistingUser(t *testing.T) {
 
 	list := second.ok(t, "", "list")
 	contains(t, list, "GitHub", "octocat", "Заметка", "SSH-ключ", "id_ed25519, 4 Б", "Карта", "•••• 1111, до 12/30", "Коды")
-	lacks(t, list, "s3cr3t", "строка 1", "4111", "JBSWY3DPEHPK3PXP", "не отправлена")
+	lacks(t, list, "s3cr3t", "строка 1", "4111", "JBSWY3DPEHPK3PXP", "не синхронизирована")
 
 	hidden := second.run(t, "", "get", "github")
 	contains(t, hidden.stdout, "Логин и пароль", "octocat", "••••••••", "https://github.com", "личный")
@@ -253,15 +253,15 @@ func TestWorkWithoutConnection(t *testing.T) {
 		t.Fatalf("add without connection failed: %s", r.stderr)
 	}
 
-	contains(t, r.stderr, "сервер недоступен", "только на этом устройстве")
-	contains(t, c.ok(t, "", "list"), "GitHub", "не отправлена")
+	contains(t, r.stderr, "сервер недоступен", "сохранено на этом устройстве", "сервер его не подтвердил", "gophkeeper sync")
+	contains(t, c.ok(t, "", "list"), "GitHub", "не синхронизирована")
 
 	r = c.run(t, "", "--offline", "list")
 	if r.code != 0 || r.stderr != "" {
 		t.Errorf("--offline list = %+v, want no warnings", r)
 	}
 
-	contains(t, c.ok(t, "", "status"), "alice", srv.Address, "не шифруется")
+	contains(t, c.ok(t, "", "status"), "alice", srv.Address, "не шифруется", "Не синхронизировано изменений:  1")
 
 	if r := c.run(t, "", "sync"); r.code != 1 || !strings.Contains(r.stderr, "сервер недоступен") {
 		t.Errorf("sync without connection = %+v, want an error", r)
@@ -273,7 +273,7 @@ func TestWorkWithoutConnection(t *testing.T) {
 
 	srv.Restart(t)
 	contains(t, c.ok(t, "", "sync"), "отправлено изменений: 1")
-	lacks(t, c.ok(t, "", "list"), "не отправлена")
+	lacks(t, c.ok(t, "", "list"), "не синхронизирована")
 	c.ok(t, "", "logout")
 
 	if r := c.run(t, "", "status"); r.code != 1 || !strings.Contains(r.stderr, "вход не выполнен") {
@@ -306,7 +306,7 @@ func TestTLS(t *testing.T) {
 	c.ok(t, "", "register", "--server", srv.Address, "--login", "alice", "--ca-cert", writeFile(t, "ca.pem", srv.CACert))
 	// Сертификат сохраняется, поэтому в других командах указывать его не нужно.
 	c.ok(t, "p\n", "add", "password", "GitHub")
-	lacks(t, c.ok(t, "", "list"), "не отправлена")
+	lacks(t, c.ok(t, "", "list"), "не синхронизирована")
 	lacks(t, c.ok(t, "", "status"), "не шифруется")
 }
 

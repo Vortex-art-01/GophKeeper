@@ -3,6 +3,7 @@ package vault_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -76,6 +77,29 @@ func (d *device) opened(t *testing.T, v *vault.Vault) *device {
 	d.Vault = v
 
 	return d
+}
+
+// reopen открывает хранилище заново. Новый процесс клиента не ждёт паузы между
+// попытками соединения с сервером.
+func (d *device) reopen(t *testing.T) {
+	t.Helper()
+
+	v, err := d.manager.Unlock([]byte(password))
+	if err != nil {
+		t.Fatalf("Unlock() returned error: %v", err)
+	}
+
+	d.opened(t, v)
+}
+
+// another возвращает то же устройство, хранилище которого открыл другой процесс.
+func (d *device) another(t *testing.T) *device {
+	t.Helper()
+
+	other := &device{store: d.store, manager: vault.NewManager(d.store, nil)}
+	other.reopen(t)
+
+	return other
 }
 
 func (d *device) sync(t *testing.T) vault.Report {
@@ -317,8 +341,7 @@ func TestFind(t *testing.T) {
 	mail := d.add(t, text("Почта", "1"))
 	upper := d.add(t, text("GitHub", "2"))
 	lower := d.add(t, text("github", "3"))
-	d.add(t, text("двойник", "4"))
-	d.add(t, text("двойник", "5"))
+	twins := []vault.Record{d.add(t, text("двойник", "4")), d.add(t, text("двойник", "5"))}
 	composed := d.add(t, text("Чай", "6"))
 
 	tests := []struct {
@@ -348,6 +371,20 @@ func TestFind(t *testing.T) {
 				t.Errorf("Find(%q) = %q, %v; want %q, %v", tt.ref, item.ID, err, tt.want, tt.err)
 			}
 		})
+	}
+
+	// Выбрать можно, только если в сообщении есть все подходящие записи и нет других.
+	_, err := d.Find("двойник")
+	message := fmt.Sprint(err)
+
+	for _, rec := range twins {
+		if !strings.Contains(message, rec.ShortID()) {
+			t.Errorf("message %q does not mention %s", message, rec.ShortID())
+		}
+	}
+
+	if strings.Contains(message, mail.ShortID()) {
+		t.Errorf("message %q mentions an unrelated record", message)
 	}
 }
 
@@ -401,7 +438,8 @@ func TestUpdateOfStaleRecord(t *testing.T) {
 }
 
 func TestUpdateOfDeletedRecordRestoresIt(t *testing.T) {
-	d := register(t, servertest.Start(t), nil)
+	srv := servertest.Start(t)
+	d := register(t, srv, nil)
 	rec := d.add(t, text("Заметка", "первая"))
 
 	d.delete(t, rec.ID)
@@ -411,10 +449,16 @@ func TestUpdateOfDeletedRecordRestoresIt(t *testing.T) {
 		t.Fatalf("Update() = %s, %v; want the same record", saved.ID, err)
 	}
 
-	// После синхронизации от удалённой записи не остаётся и следа, но сохранить
-	// изменённую всё равно можно.
+	d.sync(t)
+
+	// Если запись удалили на другом устройстве, сохранить изменённую тоже можно, но
+	// пользователь узнает об этом.
 	rec = d.get(t, rec.ID)
-	d.delete(t, rec.ID)
+
+	second := enter(t, srv, nil)
+	second.sync(t)
+	second.delete(t, rec.ID)
+	second.sync(t)
 	d.sync(t)
 
 	rec.Secret = text("Заметка", "третья")
@@ -422,11 +466,12 @@ func TestUpdateOfDeletedRecordRestoresIt(t *testing.T) {
 		t.Fatalf("Update() after sync = %s, %v; want the same record", saved.ID, err)
 	}
 
-	d.sync(t)
-
-	if got := d.texts(t); len(got) != 1 || got["Заметка"] != "третья" {
-		t.Errorf("records = %v", got)
+	if report := d.sync(t); len(report.Conflicts) != 1 || !strings.Contains(report.Conflicts[0], "удалена на другом устройстве") {
+		t.Errorf("Sync() = %+v, want 1 conflict", report)
 	}
+
+	second.sync(t)
+	checkTexts(t, map[string]string{"Заметка": "третья"}, d, second)
 }
 
 func TestDelete(t *testing.T) {
@@ -449,6 +494,31 @@ func TestDelete(t *testing.T) {
 
 	if got := d.texts(t); len(got) != 0 {
 		t.Errorf("records = %v, want none", got)
+	}
+}
+
+func TestPending(t *testing.T) {
+	d := register(t, servertest.Start(t), nil)
+	rec := d.add(t, text("Заметка", "текст"))
+
+	check := func(when string, want bool) {
+		t.Helper()
+
+		if got, err := d.Pending(rec.ID); err != nil || got != want {
+			t.Errorf("Pending() %s = %t, %v; want %t", when, got, err, want)
+		}
+	}
+
+	check("after Add()", true)
+	d.sync(t)
+	check("after sync", false)
+	d.delete(t, rec.ID)
+	check("after Delete()", true)
+	d.sync(t)
+	check("after sync of the deletion", false)
+
+	if got, err := d.Pending("missing"); err != nil || got {
+		t.Errorf("Pending() of missing record = %t, %v; want false", got, err)
 	}
 }
 

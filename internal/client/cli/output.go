@@ -70,7 +70,7 @@ func (s *session) printItems(items []vault.Item, match func(vault.Item) bool) er
 		}
 
 		if item.Pending {
-			state = "не отправлена"
+			state = "не синхронизирована"
 		}
 
 		t.row(item.ShortID(), kind, printable(itemName(item)), printable(hint), formatTime(item.UpdatedAt), state)

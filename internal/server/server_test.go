@@ -1,16 +1,20 @@
 package server_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -43,8 +47,9 @@ func config(t *testing.T) server.Config {
 	}
 }
 
-// start запускает сервер и останавливает его в конце теста.
-func start(t *testing.T, cfg server.Config) *server.Server {
+// launch запускает сервер. Функция stop просит его остановиться, а в канал stopped
+// приходит результат Run.
+func launch(t *testing.T, cfg server.Config) (srv *server.Server, stop func(), stopped <-chan error) {
 	t.Helper()
 
 	srv, err := server.New(t.Context(), cfg, slog.New(slog.DiscardHandler))
@@ -53,12 +58,30 @@ func start(t *testing.T, cfg server.Config) *server.Server {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	stopped := make(chan error, 1)
+	result := make(chan error, 1)
 
-	go func() { stopped <- srv.Run(ctx) }()
+	go func() {
+		defer close(result)
+
+		result <- srv.Run(ctx)
+	}()
 
 	t.Cleanup(func() {
 		cancel()
+		<-result
+	})
+
+	return srv, cancel, result
+}
+
+// start запускает сервер и останавливает его в конце теста.
+func start(t *testing.T, cfg server.Config) *server.Server {
+	t.Helper()
+
+	srv, stop, stopped := launch(t, cfg)
+
+	t.Cleanup(func() {
+		stop()
 
 		if err := <-stopped; err != nil {
 			t.Errorf("Run() returned error: %v", err)
@@ -192,6 +215,96 @@ func TestRunWithCanceledContext(t *testing.T) {
 
 	if err := srv.Run(ctx); err != nil {
 		t.Errorf("Run() returned error: %v", err)
+	}
+}
+
+// beginRequest отправляет серверу запрос REST без тела, в котором size байт, и ждёт,
+// пока обработчик начнёт это тело читать.
+func beginRequest(t *testing.T, srv *server.Server, size int) (net.Conn, *bufio.Reader) {
+	t.Helper()
+
+	conn, err := net.Dial("tcp", srv.HTTPAddress())
+	if err != nil {
+		t.Fatalf("failed to connect: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatalf("failed to set deadline: %v", err)
+	}
+
+	fmt.Fprintf(conn, "POST /v1/auth/kdf-params HTTP/1.1\r\nHost: localhost\r\n"+
+		"Content-Length: %d\r\nExpect: 100-continue\r\n\r\n", size)
+
+	reader := bufio.NewReader(conn)
+
+	// Такой ответ сервер отправляет, когда обработчику понадобилось тело.
+	resp, err := http.ReadResponse(reader, nil)
+	if err != nil || resp.StatusCode != http.StatusContinue {
+		t.Fatalf("response to the headers = %+v, %v; want 100 Continue", resp, err)
+	}
+
+	return conn, reader
+}
+
+func TestShutdownWaitsForRequests(t *testing.T) {
+	const body = `{"login": "alice"}`
+
+	srv, stop, stopped := launch(t, config(t))
+	conn, reader := beginRequest(t, srv, len(body))
+
+	stop()
+
+	// Остановка началась, когда сервер перестал принимать соединения.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		extra, err := net.DialTimeout("tcp", srv.HTTPAddress(), 100*time.Millisecond)
+		if err != nil {
+			break
+		}
+
+		extra.Close()
+
+		if time.Now().After(deadline) {
+			t.Fatal("server keeps accepting connections")
+		}
+	}
+
+	if _, err := io.WriteString(conn, body); err != nil {
+		t.Fatalf("failed to finish the request: %v", err)
+	}
+
+	resp, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		t.Fatalf("request was interrupted: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("server returned %s, want 200", resp.Status)
+	}
+
+	if err := <-stopped; err != nil {
+		t.Errorf("Run() returned error: %v", err)
+	}
+}
+
+// TestShutdownInterruptsStuckRequests проверяет, что соединение с запросом, который
+// не завершился вовремя, не остаётся открытым после остановки сервера.
+func TestShutdownInterruptsStuckRequests(t *testing.T) {
+	cfg := config(t)
+	cfg.ShutdownTimeout = 100 * time.Millisecond
+
+	srv, stop, stopped := launch(t, cfg)
+	_, reader := beginRequest(t, srv, 1)
+
+	stop()
+
+	if err := <-stopped; !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Run() = %v, want context.DeadlineExceeded", err)
+	}
+
+	if _, err := reader.ReadByte(); err == nil || os.IsTimeout(err) {
+		t.Errorf("reading from the connection = %v, want it to be closed", err)
 	}
 }
 

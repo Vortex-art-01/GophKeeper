@@ -186,7 +186,7 @@ func (s *detailScreen) view(m *model, width, height int) string {
 func (s *detailScreen) subtitle() string {
 	text := s.rec.Secret.Payload.Kind().Title() + ", изменена " + s.rec.UpdatedAt.Local().Format("02.01.2006 15:04")
 	if s.rec.Pending {
-		text += ", не отправлена на сервер"
+		text += ", не синхронизирована"
 	}
 
 	return text

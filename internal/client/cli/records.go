@@ -75,7 +75,7 @@ func (a *app) addKindCommand(kind secret.Kind) *cobra.Command {
 			return err
 		}
 
-		return s.saved(ctx, "Запись «%s» добавлена, её идентификатор %s", rec.Secret.Name, rec.ShortID())
+		return s.saved(ctx, rec.ID, "Запись «%s» добавлена, её идентификатор %s", rec.Secret.Name, rec.ShortID())
 	})
 
 	return cmd
@@ -115,7 +115,7 @@ func (a *app) editCommand() *cobra.Command {
 			s.warn(fmt.Sprintf("запись тем временем изменилась, ваша версия сохранена отдельно как «%s»", updated.Secret.Name))
 		}
 
-		return s.saved(ctx, "Запись «%s» изменена", updated.Secret.Name)
+		return s.saved(ctx, updated.ID, "Запись «%s» изменена", updated.Secret.Name)
 	})
 
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
@@ -154,7 +154,7 @@ func (a *app) deleteCommand() *cobra.Command {
 				return err
 			}
 
-			return s.saved(ctx, "Запись «%s» удалена", itemName(item))
+			return s.saved(ctx, item.ID, "Запись «%s» удалена", itemName(item))
 		}),
 	}
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "не спрашивать подтверждения")

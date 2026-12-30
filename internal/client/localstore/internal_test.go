@@ -44,15 +44,21 @@ func TestDamagedValues(t *testing.T) {
 	}
 }
 
-// TestBusyFile проверяет, что занятый другим процессом файл клиент ждёт не
+// TestBusyFile проверяет, что файл, который занят другим процессом, клиент ждёт не
 // бесконечно.
 func TestBusyFile(t *testing.T) {
 	store := New(t.TempDir())
 	store.timeout = 100 * time.Millisecond
 
 	err := store.Update(func(*Tx) error {
-		if err := store.View(func(*Tx) error { return nil }); !errors.Is(err, ErrBusy) {
-			t.Errorf("View() while the file is locked = %v, want ErrBusy", err)
+		for name, access := range map[string]func(func(*Tx) error) error{
+			"View":   store.View,
+			"Update": store.Update,
+			"Remove": store.Remove,
+		} {
+			if err := access(func(*Tx) error { return nil }); !errors.Is(err, ErrBusy) {
+				t.Errorf("%s() while the file is being changed = %v, want ErrBusy", name, err)
+			}
 		}
 
 		return nil

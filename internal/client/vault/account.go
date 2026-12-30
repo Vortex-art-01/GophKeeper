@@ -36,7 +36,7 @@ var (
 	// учётной записи.
 	ErrAlreadyLoggedIn = errors.New("на этом устройстве уже открыта другая учётная запись, сначала выполните gophkeeper logout")
 	// ErrUnsynced возвращается при выходе, если он привёл бы к потере изменений.
-	ErrUnsynced = errors.New("есть изменения, которых нет на сервере: выполните gophkeeper sync или повторите выход с флагом --force, чтобы их потерять")
+	ErrUnsynced = errors.New("есть изменения, которые сервер не подтвердил: выполните gophkeeper sync или, если они не нужны, повторите выход с флагом --force")
 	// ErrSessionLeft возвращается, если локальные данные удалены, но сервер не
 	// подтвердил закрытие сессии.
 	ErrSessionLeft = errors.New("локальные данные удалены, но закрыть сессию на сервере не удалось")
@@ -79,7 +79,7 @@ type Status struct {
 	Insecure bool
 	// Records — число записей на этом устройстве.
 	Records int
-	// Pending — число изменений, которые ещё не отправлены на сервер.
+	// Pending — число изменений, которые сервер ещё не подтвердил.
 	Pending int
 }
 
@@ -263,24 +263,26 @@ func (m *Manager) Unlock(password []byte) (*Vault, error) {
 }
 
 // Logout закрывает сессию и удаляет данные с этого устройства. Мастер-пароль для
-// этого не нужен. Если часть изменений не попала на сервер, а force не задан,
+// этого не нужен. Если сервер подтвердил не все изменения, а force не задан,
 // возвращает [ErrUnsynced].
 func (m *Manager) Logout(ctx context.Context, force bool) error {
-	account, err := m.account()
-	if err != nil {
+	var account localstore.Account
+
+	err := m.store.Remove(func(tx *localstore.Tx) error {
+		status, err := readStatus(tx)
+		if err != nil {
+			return err
+		}
+
+		if status.Pending > 0 && !force {
+			return ErrUnsynced
+		}
+
+		account, err = tx.Account()
+
 		return err
-	}
-
-	status, err := m.Status()
+	})
 	if err != nil {
-		return err
-	}
-
-	if status.Pending > 0 && !force {
-		return ErrUnsynced
-	}
-
-	if err := m.store.Remove(); err != nil {
 		return err
 	}
 
@@ -295,32 +297,39 @@ func (m *Manager) Logout(ctx context.Context, force bool) error {
 func (m *Manager) Status() (Status, error) {
 	var status Status
 
-	err := m.store.View(func(tx *localstore.Tx) error {
-		account, err := tx.Account()
-		if err != nil {
-			return err
-		}
+	err := m.store.View(func(tx *localstore.Tx) (err error) {
+		status, err = readStatus(tx)
 
-		status = Status{Login: account.Login, Server: account.Server, Insecure: account.Insecure}
-
-		for rec, err := range tx.Records() {
-			if err != nil {
-				return err
-			}
-
-			if !rec.Deleted {
-				status.Records++
-			}
-
-			if rec.Dirty {
-				status.Pending++
-			}
-		}
-
-		return nil
+		return err
 	})
 
 	return status, err
+}
+
+// readStatus собирает сведения об учётной записи по локальным данным.
+func readStatus(tx *localstore.Tx) (Status, error) {
+	account, err := tx.Account()
+	if err != nil {
+		return Status{}, err
+	}
+
+	status := Status{Login: account.Login, Server: account.Server, Insecure: account.Insecure}
+
+	for rec, err := range tx.Records() {
+		if err != nil {
+			return Status{}, err
+		}
+
+		if !rec.Deleted {
+			status.Records++
+		}
+
+		if rec.Dirty {
+			status.Pending++
+		}
+	}
+
+	return status, nil
 }
 
 // account возвращает учётную запись, вход в которую выполнен на устройстве.

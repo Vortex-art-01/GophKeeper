@@ -3,6 +3,7 @@ package vault
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
@@ -39,6 +40,11 @@ type Report struct {
 //     сохраняется отдельной записью;
 //   - изменение важнее удаления: запись, которую на одном устройстве удалили, а на
 //     другом изменили, остаётся.
+//
+// Если базу сервера восстановили из резервной копии, данные сверяются целиком. Всё,
+// чего в ней нет, отправляется ещё раз. Подтверждённые удаления остаются в силе:
+// запись, которая вернулась вместе с копией, снова удаляется, если после
+// восстановления её не изменили.
 //
 // Если отправить не удалось только некоторые записи, остальные всё равно
 // отправляются, а ошибка возвращается вместе с итогом.
@@ -90,14 +96,14 @@ func (s *syncer) pull(ctx context.Context) error {
 		case page.NextRevision < cursor:
 			// Сервер забыл то, что клиент уже видел: его базу восстановили из
 			// резервной копии.
-			if err := s.rewind(); err != nil {
+			if err := s.rewind(cursor); err != nil {
 				return err
 			}
 
 			continue
 		}
 
-		if err := s.apply(page); err != nil {
+		if err := s.apply(cursor, page); err != nil {
 			return err
 		}
 
@@ -120,45 +126,74 @@ func (s *syncer) cursor() (int64, error) {
 	return cursor, err
 }
 
-// apply сохраняет страницу изменений. Записи, которые изменены и здесь,
-// пропускает: конфликт разрешится при отправке.
-func (s *syncer) apply(page remote.Page) error {
+// apply сохраняет страницу изменений, которые следуют за ревизией since.
+//
+// Пока этот процесс ждал ответа, другой мог получить те же изменения и ещё более
+// новые. Поэтому всё, что не новее курсора, пропускается: устаревшая версия вернула
+// бы, например, запись, которую с тех пор удалили. А если другой процесс начал полную
+// сверку, страница не нужна целиком: вместе с ней курсор перескочил бы через
+// изменения, которых здесь ещё нет.
+func (s *syncer) apply(since int64, page remote.Page) error {
 	return s.update(func(tx *localstore.Tx) error {
-		for _, rec := range page.Records {
-			local, err := tx.Record(rec.ID)
-
-			switch {
-			case errors.Is(err, localstore.ErrNotFound):
-				if rec.Deleted {
-					continue
-				}
-			case err != nil:
-				return err
-			case local.Dirty || local.Revision >= rec.Revision:
-				continue
-			}
-
-			if err := accept(tx, rec); err != nil {
-				return err
-			}
-
-			s.report.Received++
-		}
-
-		// Другой процесс мог уйти вперёд, пока этот ждал ответа сервера.
-		if page.NextRevision <= tx.Cursor() {
+		cursor := tx.Cursor()
+		if cursor < since {
 			return nil
 		}
 
-		return tx.SetCursor(page.NextRevision)
+		for _, rec := range page.Records {
+			if rec.Revision <= cursor {
+				continue
+			}
+
+			if err := s.receive(tx, rec); err != nil {
+				return err
+			}
+		}
+
+		return tx.SetCursor(max(cursor, page.NextRevision))
 	})
+}
+
+// receive сохраняет версию записи, которая пришла с сервера. Если запись изменена и
+// здесь, оставляет её как есть: конфликт разрешится при отправке.
+func (s *syncer) receive(tx *localstore.Tx, rec remote.Record) error {
+	local, err := tx.Record(rec.ID)
+	known := err == nil
+
+	switch {
+	case !known && !errors.Is(err, localstore.ErrNotFound):
+		return err
+	case local.Dirty || local.Revision >= rec.Revision:
+		return nil
+	case local.Deleted && local.Revision == 0 && !rec.Deleted && !rec.UpdatedAt.After(local.UpdatedAt):
+		// Запись вернулась из резервной копии, см. rewind: на сервере версия, которую
+		// уже удалили. Удаление нужно отправить ещё раз.
+		local.Revision, local.Dirty, local.Payload = rec.Revision, true, rec.Payload
+
+		return tx.PutRecord(local)
+	}
+
+	// Удаление записи, которой здесь и так не видно, ничего не обновляет.
+	if known && !local.Deleted || !rec.Deleted {
+		s.report.Received++
+	}
+
+	return accept(tx, rec)
 }
 
 // rewind готовит полную сверку с сервером: все записи отправляются заново, как
 // новые. Те, что на сервере уже есть, он не примет, и дальше они разбираются как
 // обычный конфликт.
-func (s *syncer) rewind() error {
+//
+// Удаления, которые сервер подтвердил, заново не отправляются: возможно, он о них
+// помнит. Если же удалённая запись вернулась, это заметит receive.
+func (s *syncer) rewind(cursor int64) error {
 	return s.update(func(tx *localstore.Tx) error {
+		// Сверку уже начал другой процесс.
+		if tx.Cursor() != cursor {
+			return nil
+		}
+
 		var records []localstore.Record
 
 		for rec, err := range tx.Records() {
@@ -166,7 +201,8 @@ func (s *syncer) rewind() error {
 				return err
 			}
 
-			rec.Revision, rec.Dirty, rec.Payload = 0, true, nil
+			rec.Dirty = rec.Dirty || !rec.Deleted
+			rec.Revision, rec.Payload = 0, nil
 			records = append(records, rec)
 		}
 
@@ -238,18 +274,8 @@ func (e *recordError) Unwrap() error {
 // pushRecord отправляет изменение одной записи и, если нужно, разрешает конфликт.
 func (s *syncer) pushRecord(ctx context.Context, id string) error {
 	for range maxAttempts {
-		var rec localstore.Record
-
-		err := s.view(func(tx *localstore.Tx) (err error) {
-			rec, err = tx.Record(id)
-
-			return err
-		})
-		if errors.Is(err, localstore.ErrNotFound) || err == nil && !rec.Dirty {
-			return nil
-		}
-
-		if err != nil {
+		rec, err := s.prepare(id)
+		if err != nil || !rec.Dirty {
 			return err
 		}
 
@@ -276,6 +302,38 @@ func (s *syncer) pushRecord(ctx context.Context, id string) error {
 	return &recordError{name: shortID(id), err: remote.ErrConflict}
 }
 
+// prepare читает запись перед отправкой и запоминает, что именно уйдёт на сервер:
+// если ответ не дойдёт, по этому хешу клиент узнает на сервере своё изменение, даже
+// когда здесь запись уже другая. Если отправлять нечего, поле Dirty не заполнено.
+func (s *syncer) prepare(id string) (localstore.Record, error) {
+	var rec localstore.Record
+
+	err := s.update(func(tx *localstore.Tx) (err error) {
+		rec, err = tx.Record(id)
+
+		switch {
+		case errors.Is(err, localstore.ErrNotFound):
+			return nil
+		case err != nil || !rec.Dirty:
+			return err
+		}
+
+		hash := contentHash(rec.Deleted, rec.Payload)
+		if unconfirmed(rec, hash) {
+			return nil
+		}
+
+		rec.Unconfirmed = append(rec.Unconfirmed, hash)
+
+		marked := rec
+		marked.Payload = nil // содержимое не изменилось
+
+		return tx.PutRecord(marked)
+	})
+
+	return rec, err
+}
+
 // send отправляет изменение записи.
 func (s *syncer) send(ctx context.Context, rec localstore.Record) (remote.Saved, error) {
 	var saved remote.Saved
@@ -298,7 +356,8 @@ func (s *syncer) send(ctx context.Context, rec localstore.Record) (remote.Saved,
 func (s *syncer) confirm(sent localstore.Record, saved remote.Saved) error {
 	return s.update(func(tx *localstore.Tx) error {
 		local, err := tx.Record(sent.ID)
-		if errors.Is(err, localstore.ErrNotFound) {
+		if errors.Is(err, localstore.ErrNotFound) || err == nil && local.Revision != sent.Revision {
+			// Подтверждение опоздало: другой процесс уже знает о записи больше.
 			return nil
 		}
 
@@ -306,19 +365,20 @@ func (s *syncer) confirm(sent localstore.Record, saved remote.Saved) error {
 			return err
 		}
 
-		local.Payload = nil // содержимое не изменилось
 		local.Revision = saved.Revision
+		local.Unconfirmed = nil
+		local.Payload = nil // содержимое не изменилось
 
-		switch {
-		case local.Version != sent.Version:
-			err = tx.PutRecord(local)
-		case local.Deleted:
-			err = tx.DeleteRecord(local.ID)
-		default:
+		if local.Version == sent.Version {
 			local.Dirty = false
 			local.UpdatedAt = saved.UpdatedAt
-			err = tx.PutRecord(local)
+
+			if local.Deleted {
+				local.Payload = []byte{} // содержимое больше не понадобится
+			}
 		}
+
+		err = tx.PutRecord(local)
 
 		// Если между прошлой синхронизацией и этим изменением на сервере ничего не
 		// происходило, в следующий раз своё изменение можно не скачивать.
@@ -362,10 +422,9 @@ func (s *syncer) resolveConflict(ctx context.Context, rec localstore.Record) err
 
 	switch {
 	case current.Deleted && rec.Deleted, same && !rec.Deleted:
-		_, err = s.settle(rec, acceptTheirs)
-
-		return err
-	case same:
+		// Сервер уже получил это изменение, но подтверждение не дошло.
+		return s.confirm(rec, remote.Saved{Revision: current.Revision, UpdatedAt: current.UpdatedAt})
+	case same, unconfirmed(rec, contentHash(current.Deleted, current.Payload)):
 		// Сервер получил прошлое изменение, но подтверждение не дошло.
 		_, err = s.settle(rec, keepOurs)
 
@@ -419,16 +478,16 @@ func (s *syncer) decide(rec localstore.Record, apply func(tx *localstore.Tx) err
 	return err
 }
 
-// settle применяет решение, если запись не успели изменить ещё раз. Иначе решение
-// нужно принимать заново.
+// settle применяет решение, если тем временем запись не изменили ещё раз и о ней не
+// узнали ничего нового. Иначе решение нужно принимать заново.
 func (s *syncer) settle(rec localstore.Record, apply func(tx *localstore.Tx) error) (applied bool, err error) {
 	err = s.update(func(tx *localstore.Tx) error {
 		local, err := tx.Record(rec.ID)
-		if errors.Is(err, localstore.ErrNotFound) || err == nil && local.Version != rec.Version {
+		if errors.Is(err, localstore.ErrNotFound) {
 			return nil
 		}
 
-		if err != nil {
+		if err != nil || local.Version != rec.Version || local.Revision != rec.Revision {
 			return err
 		}
 
@@ -482,23 +541,26 @@ func (s *syncer) name(rec localstore.Record) string {
 	return content.Name
 }
 
-// accept заменяет локальную версию записи версией сервера.
+// accept заменяет локальную версию записи версией сервера. От удалённой записи
+// остаётся отметка без содержимого.
 func accept(tx *localstore.Tx, rec remote.Record) error {
-	if rec.Deleted {
-		return tx.DeleteRecord(rec.ID)
-	}
-
 	version, err := tx.NextVersion()
 	if err != nil {
 		return err
+	}
+
+	payload := rec.Payload
+	if rec.Deleted {
+		payload = []byte{}
 	}
 
 	return tx.PutRecord(localstore.Record{
 		ID:        rec.ID,
 		Revision:  rec.Revision,
 		Version:   version,
+		Deleted:   rec.Deleted,
 		UpdatedAt: rec.UpdatedAt,
-		Payload:   rec.Payload,
+		Payload:   payload,
 	})
 }
 
@@ -508,6 +570,25 @@ func rebase(tx *localstore.Tx, rec localstore.Record, revision int64) error {
 	rec.Payload = nil // содержимое не изменилось
 
 	return tx.PutRecord(rec)
+}
+
+// contentHash возвращает хеш зашифрованного содержимого. У каждого изменения он
+// свой: даже одинаковое содержимое шифруется каждый раз по-разному. У всех удалений
+// он один.
+func contentHash(deleted bool, payload []byte) []byte {
+	if deleted {
+		payload = nil
+	}
+
+	hash := sha256.Sum256(payload)
+
+	return hash[:]
+}
+
+// unconfirmed сообщает, что содержимое с таким хешем отправляли на сервер, но
+// подтверждения не получили.
+func unconfirmed(rec localstore.Record, hash []byte) bool {
+	return slices.ContainsFunc(rec.Unconfirmed, func(sent []byte) bool { return bytes.Equal(sent, hash) })
 }
 
 // conflictName возвращает название для копии записи, которая разошлась с другой

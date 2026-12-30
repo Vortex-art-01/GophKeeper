@@ -203,7 +203,7 @@ func (a *app) logoutCommand() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&force, "force", false, "выйти, даже если есть изменения, которых нет на сервере")
+	cmd.Flags().BoolVar(&force, "force", false, "выйти, даже если сервер подтвердил не все изменения")
 
 	return cmd
 }
@@ -235,7 +235,7 @@ func (a *app) statusCommand() *cobra.Command {
 			t.row("Логин:", status.Login)
 			t.row("Сервер:", server)
 			t.row("Записей:", status.Records)
-			t.row("Не отправлено изменений:", status.Pending)
+			t.row("Не синхронизировано изменений:", status.Pending)
 
 			return t.Flush()
 		},

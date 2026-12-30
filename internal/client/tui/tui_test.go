@@ -240,7 +240,7 @@ func TestRecordLifecycle(t *testing.T) {
 	u.enter("строка 2")
 	u.press("ctrl+s")
 	u.sees("Запись «GitHub» добавлена", "› GitHub", "Логин и пароль, octocat")
-	u.doesNotSee("не отправлена")
+	u.doesNotSee("не синхронизирована")
 
 	u.press("enter")
 	u.sees("GitHub", "Логин", "octocat", mask, "строка 1", "строка 2")
@@ -319,7 +319,7 @@ func TestAddEveryKind(t *testing.T) {
 			u.sees("Новая запись: " + tt.kind.Title())
 			u.fill(append([]string{string(tt.kind)}, tt.input...)...)
 			u.press("ctrl+s")
-			u.sees("добавлена", "(не отправлена)")
+			u.sees("добавлена", "(не синхронизирована)")
 
 			got := find(t, v, string(tt.kind))
 			if want := (secret.Secret{Name: string(tt.kind), Payload: tt.want}); !got.Equal(want) {

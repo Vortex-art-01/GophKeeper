@@ -15,6 +15,9 @@ import (
 
 var errAbort = errors.New("abort")
 
+// allow разрешает удалить данные, какими бы они ни были.
+func allow(*localstore.Tx) error { return nil }
+
 func update(t *testing.T, store *localstore.Store, fn func(tx *localstore.Tx) error) {
 	t.Helper()
 
@@ -213,17 +216,82 @@ func TestUpdateRollsBackOnError(t *testing.T) {
 
 func TestRemove(t *testing.T) {
 	store := localstore.New(t.TempDir())
+
+	if err := store.Remove(allow); !errors.Is(err, localstore.ErrNoAccount) {
+		t.Errorf("Remove() without a file = %v, want ErrNoAccount", err)
+	}
+
+	if files, err := os.ReadDir(filepath.Dir(store.Path())); err != nil || len(files) != 0 {
+		t.Errorf("Remove() without a file created %v, %v", files, err)
+	}
+
 	update(t, store, func(tx *localstore.Tx) error { return tx.SetCursor(1) })
 
-	for range 2 {
-		if err := store.Remove(); err != nil {
-			t.Fatalf("Remove() returned error: %v", err)
+	err := store.Remove(func(tx *localstore.Tx) error {
+		if got := tx.Cursor(); got != 1 {
+			t.Errorf("cursor = %d, want 1", got)
 		}
+
+		return errAbort
+	})
+	if !errors.Is(err, errAbort) {
+		t.Errorf("Remove() with a failed check = %v, want %v", err, errAbort)
+	}
+
+	if _, err := os.Stat(store.Path()); err != nil {
+		t.Errorf("file disappeared although the check failed: %v", err)
+	}
+
+	if err := store.Remove(allow); err != nil {
+		t.Errorf("Remove() returned error: %v", err)
 	}
 
 	if _, err := os.Stat(store.Path()); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("file still exists, Stat() = %v", err)
 	}
+}
+
+// TestRemoveKeepsLateChange проверяет, что изменение, которое другой процесс начал
+// сохранять между проверкой и удалением, не пропадает вместе с файлом.
+func TestRemoveKeepsLateChange(t *testing.T) {
+	store := localstore.New(t.TempDir())
+	update(t, store, func(tx *localstore.Tx) error { return tx.SetCursor(1) })
+
+	saved := make(chan error, 1)
+
+	err := store.Remove(func(*localstore.Tx) error {
+		go func() {
+			saved <- store.Update(func(tx *localstore.Tx) error {
+				return tx.PutRecord(localstore.Record{ID: "late"})
+			})
+		}()
+
+		// Без блокировки этого времени хватило бы, чтобы открыть прежний файл.
+		select {
+		case err := <-saved:
+			t.Errorf("Update() during the check = %v, want it to wait", err)
+		case <-time.After(200 * time.Millisecond):
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Remove() returned error: %v", err)
+	}
+
+	if err := <-saved; err != nil {
+		t.Fatalf("Update() returned error: %v", err)
+	}
+
+	view(t, store, func(tx *localstore.Tx) error {
+		if got := tx.Cursor(); got != 0 {
+			t.Errorf("cursor = %d, want the old data to be removed", got)
+		}
+
+		_, err := tx.Record("late")
+
+		return err
+	})
 }
 
 func TestOpenErrors(t *testing.T) {
@@ -259,8 +327,19 @@ func TestOpenErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err := store.Remove(); err == nil {
+		if err := store.Remove(allow); err == nil {
 			t.Error("Remove() of a non-empty directory succeeded")
+		}
+	})
+
+	t.Run("вместо файла блокировки каталог", func(t *testing.T) {
+		store := localstore.New(t.TempDir())
+		if err := os.Mkdir(filepath.Join(filepath.Dir(store.Path()), "vault.lock"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := store.Update(func(*localstore.Tx) error { return nil }); err == nil {
+			t.Error("Update() succeeded although the lock file cannot be opened")
 		}
 	})
 }

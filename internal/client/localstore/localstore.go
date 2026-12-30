@@ -10,6 +10,10 @@
 // Файл открывается на время каждой транзакции, а не на всё время работы
 // программы. Поэтому терминальный интерфейс и отдельные команды могут работать
 // одновременно.
+//
+// Рядом с данными лежит файл блокировки. Его занимает всякий, кто меняет данные или
+// удаляет их, поэтому [Store.Remove] не сотрёт изменение, которого не видела
+// проверка перед удалением.
 package localstore
 
 import (
@@ -33,7 +37,7 @@ import (
 // fileName — имя файла в каталоге данных клиента.
 const fileName = "vault.db"
 
-// lockTimeout — сколько ждать, пока файл освободит другой процесс.
+// lockTimeout — сколько ждать, пока файлы освободит другой процесс.
 const lockTimeout = 5 * time.Second
 
 // Ошибки, которые различают вызывающие.
@@ -85,14 +89,19 @@ type Record struct {
 	// Version — номер содержимого, который выдаёт [Tx.NextVersion]. По нему видно,
 	// изменилась ли запись с тех пор, как её прочитали.
 	Version uint64 `json:"version"`
-	// Dirty — запись изменена здесь, и сервер этого ещё не подтвердил.
+	// Dirty — запись изменена или удалена здесь, и сервер этого ещё не подтвердил.
 	Dirty bool `json:"dirty,omitempty"`
-	// Deleted — запись удалена здесь, и сервер этого ещё не подтвердил.
+	// Deleted — запись удалена. Когда сервер это подтвердит, отметка останется:
+	// по ней видно, что запись вернулась на сервер из старой резервной копии.
 	Deleted bool `json:"deleted,omitempty"`
+	// Unconfirmed — хеши содержимого, которое сервер мог получить, но не
+	// подтвердил. По ним видно, что версия на сервере — это прошлое изменение,
+	// сделанное здесь, а не чужое.
+	Unconfirmed [][]byte `json:"unconfirmed,omitempty"`
 	// UpdatedAt — время последнего изменения.
 	UpdatedAt time.Time `json:"updated_at"`
-	// Payload — зашифрованное содержимое. У удалённой записи — последнее, какое
-	// было.
+	// Payload — зашифрованное содержимое. Если запись удалена, а сервер этого ещё
+	// не подтвердил, — последнее, какое было.
 	Payload []byte `json:"-"`
 }
 
@@ -138,31 +147,46 @@ func (s *Store) Update(fn func(tx *Tx) error) error {
 		return fmt.Errorf("не удалось создать каталог данных: %w", err)
 	}
 
-	db, err := s.open(false)
-	if err != nil {
-		return err
-	}
-
-	err = db.Update(func(tx *bbolt.Tx) error {
-		for _, name := range [][]byte{metaBucket, recordsBucket, payloadBucket} {
-			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
-				return fmt.Errorf("не удалось создать раздел %s: %w", name, err)
-			}
+	return s.exclusively(func() error {
+		db, err := s.open(false)
+		if err != nil {
+			return err
 		}
 
-		return fn(&Tx{tx: tx})
-	})
+		err = db.Update(func(tx *bbolt.Tx) error {
+			for _, name := range [][]byte{metaBucket, recordsBucket, payloadBucket} {
+				if _, err := tx.CreateBucketIfNotExists(name); err != nil {
+					return fmt.Errorf("не удалось создать раздел %s: %w", name, err)
+				}
+			}
 
-	return errors.Join(err, db.Close())
+			return fn(&Tx{tx: tx})
+		})
+
+		return errors.Join(err, db.Close())
+	})
 }
 
-// Remove удаляет файл со всеми данными. Если файла нет, это не ошибка.
-func (s *Store) Remove() error {
-	if err := os.Remove(s.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("не удалось удалить локальные данные: %w", err)
+// Remove удаляет файл со всеми данными, если функция check, которая может их
+// прочитать, не вернула ошибку. Между проверкой и удалением данные никто не
+// изменит. Если вход ещё не выполнялся, возвращает [ErrNoAccount].
+func (s *Store) Remove(check func(tx *Tx) error) error {
+	// Иначе файл блокировки появился бы и там, где удалять нечего.
+	if _, err := os.Stat(s.path); errors.Is(err, fs.ErrNotExist) {
+		return ErrNoAccount
 	}
 
-	return nil
+	return s.exclusively(func() error {
+		if err := s.View(check); err != nil {
+			return err
+		}
+
+		if err := os.Remove(s.path); err != nil {
+			return fmt.Errorf("не удалось удалить локальные данные: %w", err)
+		}
+
+		return nil
+	})
 }
 
 // open открывает файл. Читать его могут несколько процессов сразу, писать —

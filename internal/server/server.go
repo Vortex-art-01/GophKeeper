@@ -4,6 +4,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -28,8 +29,9 @@ import (
 )
 
 const (
-	// shutdownTimeout — сколько сервер ждёт начатые запросы при остановке.
-	shutdownTimeout = 10 * time.Second
+	// defaultShutdownTimeout — сколько сервер ждёт начатые запросы при остановке, если
+	// в настройках не указано другое.
+	defaultShutdownTimeout = 10 * time.Second
 
 	// headerTimeout — сколько HTTP-сервер ждёт заголовки запроса.
 	headerTimeout = 10 * time.Second
@@ -55,13 +57,17 @@ type Config struct {
 	SessionTTL time.Duration
 	// HashCost — трудоёмкость bcrypt; 0 — значение по умолчанию.
 	HashCost int
+	// ShutdownTimeout — сколько ждать начатые запросы при остановке; 0 — значение по
+	// умолчанию.
+	ShutdownTimeout time.Duration
 }
 
 // Server — сервер GophKeeper. Создаётся функцией [New], работает, пока выполняется
 // [Server.Run].
 type Server struct {
-	log   *slog.Logger
-	store *storage.Storage
+	log             *slog.Logger
+	store           *storage.Storage
+	shutdownTimeout time.Duration
 
 	grpc     *grpc.Server
 	listener net.Listener
@@ -77,7 +83,7 @@ type Server struct {
 // New открывает хранилище и занимает адреса. Запросы сервер начнёт принимать в
 // [Server.Run].
 func New(ctx context.Context, cfg Config, log *slog.Logger) (_ *Server, err error) {
-	s := &Server{log: log}
+	s := &Server{log: log, shutdownTimeout: cmp.Or(cfg.ShutdownTimeout, defaultShutdownTimeout)}
 
 	// Если что-то не удалось, всё открытое к этому моменту нужно закрыть.
 	defer func() {
@@ -131,7 +137,8 @@ func (s *Server) HTTPAddress() string {
 }
 
 // Run принимает запросы, пока не отменён ctx, а затем дожидается завершения
-// начатых и закрывает хранилище. Повторно запустить сервер нельзя.
+// начатых и закрывает хранилище. Запросы, которые не успели завершиться за
+// отведённое на остановку время, прерывает. Повторно запустить сервер нельзя.
 func (s *Server) Run(ctx context.Context) error {
 	group, ctx := errgroup.WithContext(ctx)
 
@@ -240,17 +247,20 @@ func (s *Server) shutdown() error {
 
 	if s.http != nil {
 		// Контекст Run уже отменён, ждать по нему нельзя.
-		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), s.shutdownTimeout)
 		defer cancel()
 
+		// Когда время выходит, Shutdown только перестаёт ждать. Соединения он
+		// оставляет открытыми, хотя gRPC, без которого запросы не выполнить, сейчас
+		// остановится.
 		if err = s.http.Shutdown(ctx); err != nil {
-			err = fmt.Errorf("stop HTTP server: %w", err)
+			err = errors.Join(fmt.Errorf("stop HTTP server: %w", err), s.http.Close())
 		}
 
-		stopGRPC(s.internal)
+		stopGRPC(s.internal, s.shutdownTimeout)
 	}
 
-	stopGRPC(s.grpc)
+	stopGRPC(s.grpc, s.shutdownTimeout)
 
 	return err
 }
@@ -292,9 +302,9 @@ func serveGRPC(server *grpc.Server, listener net.Listener) error {
 	return nil
 }
 
-// stopGRPC дожидается начатых запросов, но не дольше shutdownTimeout.
-func stopGRPC(server *grpc.Server) {
-	timer := time.AfterFunc(shutdownTimeout, server.Stop)
+// stopGRPC дожидается начатых запросов, но не дольше timeout.
+func stopGRPC(server *grpc.Server, timeout time.Duration) {
+	timer := time.AfterFunc(timeout, server.Stop)
 	defer timer.Stop()
 
 	server.GracefulStop()

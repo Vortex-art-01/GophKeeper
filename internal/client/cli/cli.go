@@ -183,16 +183,23 @@ func (s *session) sync(ctx context.Context) error {
 	return nil
 }
 
-// saved отправляет изменение на сервер и сообщает о нём. На этом устройстве оно уже
-// сохранено, поэтому сказать о нём нужно, даже если отправку прервали.
-func (s *session) saved(ctx context.Context, format string, args ...any) error {
+// saved отправляет изменение записи id на сервер и сообщает о нём. На этом
+// устройстве оно уже сохранено, поэтому сказать о нём нужно, даже если отправку
+// прервали.
+//
+// Если сервер не подтвердил изменение, он всё равно мог его получить: теряются и
+// ответы. Поэтому клиент говорит только то, что знает, и советует sync: повторная
+// команда add создала бы вторую такую же запись.
+func (s *session) saved(ctx context.Context, id, format string, args ...any) error {
 	err := s.sync(ctx)
 
 	fmt.Fprintf(s.out, format+"\n", args...)
 
-	if s.offline || err != nil {
-		s.note("Изменение есть только на этом устройстве, на сервер оно попадёт при следующей синхронизации")
+	pending, checkErr := s.vault.Pending(id)
+	if pending {
+		s.note("Изменение сохранено на этом устройстве, но сервер его не подтвердил.")
+		s.note("Повторять команду не нужно: чтобы отправить изменение, выполните gophkeeper sync.")
 	}
 
-	return err
+	return errors.Join(err, checkErr)
 }

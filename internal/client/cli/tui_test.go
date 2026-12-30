@@ -30,7 +30,7 @@ func TestShowTUI(t *testing.T) {
 	}{
 		{name: "изменение отправлено"},
 		{name: "интерфейс закрылся сам", result: tui.ErrIdle, note: "10 минут не было действий"},
-		{name: "сервер недоступен", stopped: true, note: "Внимание: не все изменения отправлены", pending: 1},
+		{name: "сервер недоступен", stopped: true, note: "Внимание: сервер подтвердил не все изменения", pending: 1},
 		{name: "работа без связи", offline: true, pending: 1},
 		{name: "ошибка интерфейса", result: errBroken, want: errBroken, pending: 1},
 	}

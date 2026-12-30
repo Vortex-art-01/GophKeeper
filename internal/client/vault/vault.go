@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"iter"
 	"slices"
 	"strings"
 	"sync"
@@ -50,7 +51,7 @@ type Item struct {
 	Metadata string
 	// UpdatedAt — время последнего изменения.
 	UpdatedAt time.Time
-	// Pending — изменения записи ещё не отправлены на сервер.
+	// Pending — сервер ещё не подтвердил изменения записи.
 	Pending bool
 	// Err — почему запись не удалось прочитать. В этом случае заполнены только
 	// ID, UpdatedAt и Pending.
@@ -81,7 +82,7 @@ type Record struct {
 	Secret secret.Secret
 	// UpdatedAt — время последнего изменения.
 	UpdatedAt time.Time
-	// Pending — изменения записи ещё не отправлены на сервер.
+	// Pending — сервер ещё не подтвердил изменения записи.
 	Pending bool
 
 	// version — номер содержимого, которое прочитано. Нужен, чтобы заметить, что
@@ -205,7 +206,7 @@ func (v *Vault) Find(ref string) (Item, error) {
 		func(i Item) bool { return i.Err == nil && strings.EqualFold(i.Name, ref) },
 		func(i Item) bool { return len(id) >= minPrefixLength && strings.HasPrefix(i.ID, id) },
 	} {
-		found := slices.DeleteFunc(slices.Clone(items), func(i Item) bool { return !match(i) })
+		found := slices.Collect(matching(items, match))
 
 		switch len(found) {
 		case 0:
@@ -286,7 +287,7 @@ func (v *Vault) Update(rec Record) (Record, error) {
 		current, err := tx.Record(rec.ID)
 
 		switch {
-		case errors.Is(err, localstore.ErrNotFound):
+		case errors.Is(err, localstore.ErrNotFound), err == nil && current.Deleted && !current.Dirty:
 			// Запись удалили на другом устройстве, а здесь она нужна: синхронизация
 			// восстановит её.
 			current = localstore.Record{ID: rec.ID}
@@ -335,6 +336,25 @@ func (v *Vault) Delete(id string) error {
 
 		return tx.PutRecord(rec)
 	})
+}
+
+// Pending сообщает, есть ли у записи с полным идентификатором id изменения, которые
+// сервер ещё не подтвердил. Удаление записи — тоже изменение.
+func (v *Vault) Pending(id string) (bool, error) {
+	var pending bool
+
+	err := v.view(func(tx *localstore.Tx) error {
+		rec, err := tx.Record(id)
+		if errors.Is(err, localstore.ErrNotFound) {
+			return nil
+		}
+
+		pending = rec.Dirty
+
+		return err
+	})
+
+	return pending, err
 }
 
 // view читает локальные данные.
@@ -432,6 +452,17 @@ func (v *Vault) item(rec localstore.Record) Item {
 // newRecord соединяет сведения о записи с её содержимым.
 func newRecord(rec localstore.Record, content secret.Secret) Record {
 	return Record{ID: rec.ID, Secret: content, UpdatedAt: rec.UpdatedAt, Pending: rec.Dirty, version: rec.Version}
+}
+
+// matching перебирает записи, для которых match возвращает true.
+func matching(items []Item, match func(Item) bool) iter.Seq[Item] {
+	return func(yield func(Item) bool) {
+		for _, item := range items {
+			if match(item) && !yield(item) {
+				return
+			}
+		}
+	}
 }
 
 // ambiguous перечисляет записи, между которыми нужно выбрать.

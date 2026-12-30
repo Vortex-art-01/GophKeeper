@@ -41,8 +41,19 @@ func ReadAll(r io.Reader) ([]byte, error) {
 }
 
 // Create сохраняет content в новый файл, который может прочитать только его
-// владелец. Существующий файл не перезаписывает, а возвращает [ErrExists].
+// владелец. Существующий файл не перезаписывает, а возвращает [ErrExists]. Если
+// записать содержимое целиком не удалось, файла не остаётся, и попытку можно
+// повторить.
 func Create(path string, content []byte) error {
+	return create(path, func(w io.Writer) error {
+		_, err := w.Write(content)
+
+		return err
+	})
+}
+
+// create делает то же, что [Create], а содержимое записывает функцией write.
+func create(path string, write func(w io.Writer) error) error {
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("%w: %s", ErrExists, path)
@@ -52,9 +63,10 @@ func Create(path string, content []byte) error {
 		return fmt.Errorf("не удалось создать файл: %w", err)
 	}
 
-	_, err = file.Write(content)
-	if err := errors.Join(err, file.Close()); err != nil {
-		return fmt.Errorf("не удалось записать файл: %w", err)
+	err = write(file)
+	if err = errors.Join(err, file.Close()); err != nil {
+		// Файл создан этим же вызовом, поэтому чужие данные не пострадают.
+		return fmt.Errorf("не удалось записать файл: %w", errors.Join(err, os.Remove(path)))
 	}
 
 	return nil

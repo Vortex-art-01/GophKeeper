@@ -15,7 +15,9 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
+	"github.com/Vortex-art-01/GophKeeper/internal/client/localstore"
 	"github.com/Vortex-art-01/GophKeeper/internal/client/remote"
+	"github.com/Vortex-art-01/GophKeeper/internal/client/vault"
 	"github.com/Vortex-art-01/GophKeeper/internal/secret"
 	"github.com/Vortex-art-01/GophKeeper/internal/server/servertest"
 )
@@ -302,35 +304,110 @@ func newScript(ctx context.Context, in io.Reader) *console {
 	return newConsole(cmd)
 }
 
-// TestInterruptedSync проверяет, что пользователь узнаёт о сохранённом изменении,
-// даже если прервал его отправку на сервер.
-func TestInterruptedSync(t *testing.T) {
-	srv := servertest.Start(t)
+// flaky — соединение с настоящим сервером, в котором тест подменяет ответы на
+// сохранение записей.
+type flaky struct {
+	vault.Server
 
-	manager, err := (&app{dataDir: t.TempDir()}).manager()
-	if err != nil {
-		t.Fatalf("manager() returned error: %v", err)
+	respond func(id string, saved remote.Saved) (remote.Saved, error)
+}
+
+func (f *flaky) Put(ctx context.Context, id string, base int64, payload []byte) (remote.Saved, error) {
+	saved, err := f.Server.Put(ctx, id, base, payload)
+	if err != nil || f.respond == nil {
+		return saved, err
 	}
 
-	v, err := manager.Register(t.Context(), remote.Options{Address: srv.Address, Insecure: true}, "alice", []byte("correct horse"))
-	if err != nil {
-		t.Fatalf("Register() returned error: %v", err)
+	return f.respond(id, saved)
+}
+
+// TestSaved проверяет, что о сохранённом изменении клиент сообщает только то, что
+// знает, и что после его совета выполнить sync всё оказывается на месте.
+func TestSaved(t *testing.T) {
+	tests := []struct {
+		name        string
+		interrupted bool // отправку прервали
+		// own и other — ошибки вместо ответов на сохранение этой записи и другой,
+		// которую не отправили раньше.
+		own, other error
+		want       error
+		confirmed  bool
+	}{
+		{name: "сервер подтвердил", confirmed: true},
+		{name: "ответ потерян", own: remote.ErrUnavailable, other: remote.ErrUnavailable},
+		{name: "отправку прервали", interrupted: true, want: context.Canceled},
+		{name: "сервер отклонил запись", own: remote.ErrRejected},
+		{name: "сервер отклонил другую запись", other: remote.ErrRejected, confirmed: true},
 	}
-	defer v.Close()
 
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	con, screen := terminal("")
-	s := &session{console: con, vault: v}
+			server := &flaky{}
+			manager := vault.NewManager(localstore.New(t.TempDir()), func(opts remote.Options) (vault.Server, error) {
+				client, err := remote.Dial(opts)
+				server.Server = client
 
-	if err := s.saved(ctx, "Запись «%s» удалена", "GitHub"); !errors.Is(err, context.Canceled) {
-		t.Errorf("saved() = %v, want context.Canceled", err)
-	}
+				return server, err
+			})
+			options := remote.Options{Address: servertest.Start(t).Address, Insecure: true}
 
-	for _, want := range []string{"Запись «GitHub» удалена\n", "только на этом устройстве"} {
-		if !strings.Contains(screen.String(), want) {
-			t.Errorf("screen = %q, want %q", screen, want)
-		}
+			v, err := manager.Register(t.Context(), options, "alice", []byte("correct horse"))
+			if err != nil {
+				t.Fatalf("Register() returned error: %v", err)
+			}
+			defer v.Close()
+
+			var rec vault.Record
+
+			for _, name := range []string{"Другая", "GitHub"} {
+				if rec, err = v.Add(secret.Secret{Name: name, Payload: &secret.Text{Content: "текст"}}); err != nil {
+					t.Fatalf("Add() returned error: %v", err)
+				}
+			}
+
+			server.respond = func(id string, saved remote.Saved) (remote.Saved, error) {
+				if id == rec.ID {
+					return saved, tt.own
+				}
+
+				return saved, tt.other
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			if tt.interrupted {
+				cancel()
+			}
+
+			con, screen := terminal("")
+			s := &session{console: con, vault: v}
+
+			if err := s.saved(ctx, rec.ID, "Запись «%s» добавлена", rec.Secret.Name); !errors.Is(err, tt.want) {
+				t.Errorf("saved() = %v, want %v", err, tt.want)
+			}
+
+			if !strings.Contains(screen.String(), "Запись «GitHub» добавлена\n") {
+				t.Errorf("screen = %q, want a message about the record", screen)
+			}
+
+			for _, text := range []string{"сохранено на этом устройстве", "сервер его не подтвердил", "выполните gophkeeper sync"} {
+				if strings.Contains(screen.String(), text) == tt.confirmed {
+					t.Errorf("screen = %q, contains %q = %t", screen, text, !tt.confirmed)
+				}
+			}
+
+			server.respond = nil
+
+			if report, err := v.Sync(t.Context()); err != nil || len(report.Conflicts) != 0 {
+				t.Errorf("Sync() = %+v, %v; want no conflicts", report, err)
+			}
+
+			if status, err := manager.Status(); err != nil || status.Records != 2 || status.Pending != 0 {
+				t.Errorf("Status() = %+v, %v; want 2 records and nothing pending", status, err)
+			}
+		})
 	}
 }

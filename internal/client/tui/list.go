@@ -198,7 +198,7 @@ func (s *listScreen) row(item vault.Item, current bool, nameWidth, width int) st
 	}
 
 	if item.Pending {
-		details += " (не отправлена)"
+		details += " (не синхронизирована)"
 	}
 
 	cursor := "  "

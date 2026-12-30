@@ -67,7 +67,7 @@ func (a *app) showTUI(
 	s.warnAll(report.Conflicts)
 
 	if err != nil && ctx.Err() == nil {
-		s.warn(fmt.Sprintf("не все изменения отправлены, они уйдут при следующей синхронизации: %v", err))
+		s.warn(fmt.Sprintf("сервер подтвердил не все изменения: %v. Чтобы отправить остальные, выполните gophkeeper sync", err))
 	}
 
 	return ctx.Err()

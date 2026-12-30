@@ -22,6 +22,7 @@ type proxy struct {
 	put     func(ctx context.Context, id string, base int64, payload []byte) (remote.Saved, error)
 	delete  func(ctx context.Context, id string, base int64) (remote.Saved, error)
 	changes func(ctx context.Context, since int64) (remote.Page, error)
+	record  func(ctx context.Context, id string) (remote.Record, error)
 }
 
 func (p *proxy) Put(ctx context.Context, id string, base int64, payload []byte) (remote.Saved, error) {
@@ -46,6 +47,14 @@ func (p *proxy) Changes(ctx context.Context, since int64) (remote.Page, error) {
 	}
 
 	return p.Server.Changes(ctx, since)
+}
+
+func (p *proxy) Record(ctx context.Context, id string) (remote.Record, error) {
+	if p.record != nil {
+		return p.record(ctx, id)
+	}
+
+	return p.Server.Record(ctx, id)
 }
 
 // through возвращает функцию подключения, все соединения которой идут через p.
@@ -110,7 +119,13 @@ func TestSyncDeliversChanges(t *testing.T) {
 		t.Errorf("first device sync = %+v, want 2 received", report)
 	}
 
-	checkTexts(t, map[string]string{"Заметка": "вторая"}, first, second)
+	// Удалённой записи на третьем устройстве и не было, поэтому она не считается.
+	third := enter(t, srv, nil)
+	if report := third.sync(t); report.Received != 1 {
+		t.Errorf("new device sync = %+v, want 1 received", report)
+	}
+
+	checkTexts(t, map[string]string{"Заметка": "вторая"}, first, second, third)
 }
 
 func TestSyncResolvesConflicts(t *testing.T) {
@@ -210,14 +225,9 @@ func TestSyncOffline(t *testing.T) {
 	}
 
 	srv.Restart(t)
+	d.reopen(t)
 
-	// Новый процесс клиента не ждёт паузы между попытками соединения.
-	v, err := d.manager.Unlock([]byte(password))
-	if err != nil {
-		t.Fatalf("Unlock() returned error: %v", err)
-	}
-
-	if report := d.opened(t, v).sync(t); report.Sent != 1 {
+	if report := d.sync(t); report.Sent != 1 {
 		t.Errorf("Sync() after reconnect = %+v, want 1 sent", report)
 	}
 }
@@ -258,9 +268,105 @@ func TestSyncAfterLostConfirmation(t *testing.T) {
 		t.Errorf("own changes were reported as conflicts: %v", report.Conflicts)
 	}
 
+	// Запись открыли для правки ещё до того, как клиент узнал о подтверждении. Её
+	// содержимое с тех пор не изменилось, поэтому копия не нужна.
+	kept.Secret = text("Останется", "новый текст")
+	if saved, err := d.Update(kept); err != nil || saved.ID != kept.ID {
+		t.Errorf("Update() = %s %q, %v; want the same record", saved.ID, saved.Secret.Name, err)
+	}
+
+	d.sync(t)
+
 	second := enter(t, srv, nil)
 	second.sync(t)
-	checkTexts(t, map[string]string{"Останется": "текст"}, d, second)
+	checkTexts(t, map[string]string{"Останется": "новый текст"}, d, second)
+}
+
+// TestSyncAfterLostConfirmationAndNewChange проверяет, что клиент узнаёт на сервере
+// своё прошлое изменение, даже когда запись здесь уже другая.
+func TestSyncAfterLostConfirmationAndNewChange(t *testing.T) {
+	tests := []struct {
+		name     string
+		change   func(t *testing.T, d, second *device, id string)
+		want     map[string]string
+		conflict string
+	}{
+		{
+			name:   "изменена",
+			change: func(t *testing.T, d, _ *device, id string) { d.setText(t, id, "третья") },
+			want:   map[string]string{"Заметка": "третья"},
+		},
+		{
+			name:   "удалена",
+			change: func(t *testing.T, d, _ *device, id string) { d.delete(t, id) },
+			want:   map[string]string{},
+		},
+		{
+			name: "изменена и на другом устройстве",
+			change: func(t *testing.T, d, second *device, id string) {
+				second.sync(t)
+				second.setText(t, id, "чужая")
+				second.sync(t)
+				d.setText(t, id, "третья")
+			},
+			want:     map[string]string{"Заметка": "чужая", "Заметка (конфликт …)": "третья"},
+			conflict: "изменена и здесь, и на другом устройстве",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			srv := servertest.Start(t)
+			p := &proxy{}
+			d := register(t, srv, through(p))
+			second := enter(t, srv, nil)
+			rec := d.add(t, text("Заметка", "первая"))
+
+			interrupted := func() {
+				t.Helper()
+
+				if _, err := d.Sync(t.Context()); !errors.Is(err, remote.ErrUnavailable) {
+					t.Fatalf("Sync() = %v, want ErrUnavailable", err)
+				}
+			}
+
+			// Первую версию сервер принимает, но ответ теряется.
+			p.put = func(ctx context.Context, id string, base int64, payload []byte) (remote.Saved, error) {
+				if _, err := p.Server.Put(ctx, id, base, payload); err != nil {
+					t.Errorf("server rejected record: %v", err)
+				}
+
+				return remote.Saved{}, remote.ErrUnavailable
+			}
+
+			interrupted()
+
+			// Вторая до сервера не доходит.
+			p.put = func(context.Context, string, int64, []byte) (remote.Saved, error) {
+				return remote.Saved{}, remote.ErrUnavailable
+			}
+
+			d.setText(t, rec.ID, "вторая")
+			interrupted()
+
+			p.put = nil
+			tt.change(t, d, second, rec.ID)
+
+			report := d.sync(t)
+			if got := strings.Join(report.Conflicts, "\n"); (got == "") != (tt.conflict == "") || !strings.Contains(got, tt.conflict) {
+				t.Errorf("conflicts = %q, want %q", got, tt.conflict)
+			}
+
+			second.sync(t)
+			checkTexts(t, tt.want, d, second)
+
+			if status, err := d.manager.Status(); err != nil || status.Pending != 0 {
+				t.Errorf("Status() = %+v, %v; want nothing pending", status, err)
+			}
+		})
+	}
 }
 
 func TestSyncAfterLostDeleteConfirmation(t *testing.T) {
@@ -268,15 +374,23 @@ func TestSyncAfterLostDeleteConfirmation(t *testing.T) {
 	p := &proxy{}
 	d := register(t, srv, through(p))
 	rec := d.add(t, text("Заметка", "текст"))
+	restored := d.add(t, text("Передумали удалять", "текст"))
 	d.sync(t)
 	d.delete(t, rec.ID)
+	d.delete(t, restored.ID)
 
 	p.delete = func(ctx context.Context, id string, base int64) (remote.Saved, error) {
 		if _, err := p.Server.Delete(ctx, id, base); err != nil {
 			t.Errorf("server rejected deletion: %v", err)
 		}
 
-		return remote.Saved{}, remote.ErrUnavailable
+		// Ошибка, которая прерывает синхронизацию, возвращается только на последней
+		// записи.
+		if id == max(rec.ID, restored.ID) {
+			return remote.Saved{}, remote.ErrUnavailable
+		}
+
+		return remote.Saved{}, remote.ErrRejected
 	}
 
 	if _, err := d.Sync(t.Context()); !errors.Is(err, remote.ErrUnavailable) {
@@ -285,12 +399,173 @@ func TestSyncAfterLostDeleteConfirmation(t *testing.T) {
 
 	p.delete = nil
 
-	if report := d.sync(t); len(report.Conflicts) != 0 {
-		t.Errorf("own deletion was reported as a conflict: %v", report.Conflicts)
+	restored.Secret = text("Передумали удалять", "новый текст")
+	if _, err := d.Update(restored); err != nil {
+		t.Fatalf("Update() returned error: %v", err)
 	}
 
-	if status, err := d.manager.Status(); err != nil || status.Pending != 0 || status.Records != 0 {
-		t.Errorf("Status() = %+v, %v; want nothing left", status, err)
+	if report := d.sync(t); len(report.Conflicts) != 0 {
+		t.Errorf("own deletions were reported as conflicts: %v", report.Conflicts)
+	}
+
+	second := enter(t, srv, nil)
+	second.sync(t)
+	checkTexts(t, map[string]string{"Передумали удалять": "новый текст"}, d, second)
+
+	if status, err := d.manager.Status(); err != nil || status.Pending != 0 || status.Records != 1 {
+		t.Errorf("Status() = %+v, %v; want 1 record and nothing pending", status, err)
+	}
+}
+
+// TestSyncIgnoresLateResponses проверяет, что ответ сервера, который пришёл, когда
+// другой процесс на этом же устройстве уже ушёл вперёд, не отменяет его работу.
+func TestSyncIgnoresLateResponses(t *testing.T) {
+	tests := []struct {
+		name string
+		// late задерживает ответ, который идёт через p, и выполняет тем временем
+		// действия другого процесса.
+		late func(t *testing.T, srv *servertest.Server, p *proxy, other *device, id string)
+	}{
+		{
+			name: "страница изменений",
+			late: func(t *testing.T, srv *servertest.Server, p *proxy, other *device, _ string) {
+				author := enter(t, srv, nil)
+				gone := author.add(t, text("Лишняя", "текст"))
+				author.sync(t)
+
+				p.changes = func(ctx context.Context, since int64) (remote.Page, error) {
+					p.changes = nil
+					page, err := p.Server.Changes(ctx, since)
+
+					other.sync(t)
+					other.delete(t, gone.ID)
+					other.sync(t)
+
+					// Запись не вернулась бы и благодаря отметке об удалении, а здесь
+					// проверяется курсор.
+					if err := other.store.Update(func(tx *localstore.Tx) error {
+						return tx.DeleteRecord(gone.ID)
+					}); err != nil {
+						t.Errorf("failed to erase record: %v", err)
+					}
+
+					return page, err
+				}
+			},
+		},
+		{
+			name: "страница изменений, которую запросили до полной сверки",
+			late: func(t *testing.T, srv *servertest.Server, p *proxy, other *device, _ string) {
+				moveCursor := func(revision int64) {
+					if err := other.store.Update(func(tx *localstore.Tx) error {
+						return tx.SetCursor(revision)
+					}); err != nil {
+						t.Errorf("failed to move cursor: %v", err)
+					}
+				}
+
+				extra := other.add(t, text("Лишняя", "текст"))
+				other.sync(t)
+
+				author := enter(t, srv, nil)
+				author.sync(t)
+				author.delete(t, extra.ID)
+				author.sync(t)
+
+				// После восстановления сервер выдаёт ревизии заново. Здесь удаление
+				// получило третью, а её это устройство уже видело.
+				moveCursor(3)
+
+				p.changes = func(ctx context.Context, since int64) (remote.Page, error) {
+					p.changes = nil
+					page, err := p.Server.Changes(ctx, since)
+
+					moveCursor(0)
+
+					return page, err
+				}
+			},
+		},
+		{
+			name: "подтверждение",
+			late: func(t *testing.T, _ *servertest.Server, p *proxy, other *device, id string) {
+				other.setText(t, id, "вторая")
+
+				p.put = func(ctx context.Context, id string, base int64, payload []byte) (remote.Saved, error) {
+					p.put = nil
+					saved, err := p.Server.Put(ctx, id, base, payload)
+
+					other.sync(t)
+					other.setText(t, id, "третья")
+					other.sync(t)
+
+					return saved, err
+				}
+			},
+		},
+		{
+			name: "версия записи, с которой возник конфликт",
+			late: func(t *testing.T, srv *servertest.Server, p *proxy, other *device, id string) {
+				second := enter(t, srv, nil)
+				second.sync(t)
+				second.delete(t, id)
+				second.sync(t)
+				other.setText(t, id, "вторая")
+
+				p.record = func(ctx context.Context, id string) (remote.Record, error) {
+					p.record = nil
+					current, err := p.Server.Record(ctx, id)
+
+					// Конфликт разрешает другой процесс, он же о нём и сообщает.
+					if report := other.sync(t); len(report.Conflicts) != 1 {
+						t.Errorf("Sync() = %+v, want 1 conflict", report)
+					}
+
+					return current, err
+				}
+			},
+		},
+		{
+			name: "известие о восстановлении сервера",
+			late: func(t *testing.T, _ *servertest.Server, p *proxy, other *device, id string) {
+				p.changes = func(context.Context, int64) (remote.Page, error) {
+					p.changes = nil
+
+					other.setText(t, id, "вторая")
+					other.sync(t)
+					other.setText(t, id, "третья")
+
+					return remote.Page{}, nil
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			srv := servertest.Start(t)
+			p := &proxy{}
+			d := register(t, srv, through(p))
+			rec := d.add(t, text("Заметка", "первая"))
+			d.sync(t)
+
+			other := d.another(t)
+			tt.late(t, srv, p, other, rec.ID)
+
+			if report := d.sync(t); len(report.Conflicts) != 0 {
+				t.Errorf("Sync() with a late response reported conflicts: %v", report.Conflicts)
+			}
+
+			other.setText(t, rec.ID, "последняя")
+
+			if report := other.sync(t); len(report.Conflicts) != 0 {
+				t.Errorf("Sync() after a late response reported conflicts: %v", report.Conflicts)
+			}
+
+			checkTexts(t, map[string]string{"Заметка": "последняя"}, d, other)
+		})
 	}
 }
 
@@ -444,56 +719,115 @@ func TestSyncReopensSession(t *testing.T) {
 }
 
 // TestSyncAfterServerRestore проверяет, что после восстановления сервера из
-// резервной копии данные клиента не теряются и снова оказываются на сервере.
+// резервной копии данные клиента не теряются и снова оказываются на сервере, а
+// записи, удаление которых сервер подтвердил, не возвращаются.
 func TestSyncAfterServerRestore(t *testing.T) {
 	srv := servertest.Start(t)
 	d := register(t, srv, nil)
 	d.add(t, text("Старая", "первая"))
 	changed := d.add(t, text("Изменённая", "до копии"))
+	gone := d.add(t, text("Удалённая", "до копии"))
+	changedAndGone := d.add(t, text("Изменённая и удалённая", "до копии"))
+	goneBefore := d.add(t, text("Удалённая до копии", "до копии"))
+	needed := d.add(t, text("Удалённая, но нужная", "до копии"))
+	d.sync(t)
+	d.delete(t, goneBefore.ID)
 	d.sync(t)
 
-	srv.Stop()
-	copyFile(t, srv.Database, srv.Database+".bak")
-	srv.Restart(t)
+	second := enter(t, srv, nil)
+	second.sync(t)
 
-	reopen := func() {
-		v, err := d.manager.Unlock([]byte(password))
-		if err != nil {
-			t.Fatalf("Unlock() returned error: %v", err)
-		}
+	restore := backup(t, srv)
 
-		d.opened(t, v)
-	}
-
-	reopen()
+	d.reopen(t)
 	d.setText(t, changed.ID, "после копии")
+	d.setText(t, changedAndGone.ID, "после копии")
 	d.add(t, text("Новая", "вторая"))
 	d.sync(t)
 
-	srv.Stop()
-
-	for _, suffix := range []string{"-wal", "-shm"} {
-		if err := os.Remove(srv.Database + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
-			t.Fatal(err)
-		}
+	for _, rec := range []vault.Record{gone, changedAndGone, needed} {
+		d.delete(t, rec.ID)
 	}
 
-	copyFile(t, srv.Database+".bak", srv.Database)
-	srv.Restart(t)
-	reopen()
+	d.sync(t)
+	restore()
+
+	// Второе устройство об этих удалениях не знает и меняет одну из записей.
+	second.reopen(t)
+	second.setText(t, needed.ID, "после восстановления")
+	second.sync(t)
+
+	d.reopen(t)
 
 	if report := d.sync(t); len(report.Conflicts) != 1 {
 		t.Errorf("Sync() = %+v, want 1 conflict", report)
 	}
 
-	second := enter(t, srv, nil)
 	second.sync(t)
+
+	third := enter(t, srv, nil)
+	third.sync(t)
 	checkTexts(t, map[string]string{
 		"Старая":     "первая",
 		"Новая":      "вторая",
 		"Изменённая": "до копии",
 		"Изменённая (конфликт …)": "после копии",
-	}, d, second)
+		"Удалённая, но нужная":    "после восстановления",
+	}, d, second, third)
+}
+
+// TestDeletionAfterServerRestore проверяет, что удаление повторит любое устройство,
+// которое о нём знает, даже если самой записи на нём никогда не было.
+func TestDeletionAfterServerRestore(t *testing.T) {
+	srv := servertest.Start(t)
+	d := register(t, srv, nil)
+	rec := d.add(t, text("Заметка", "текст"))
+	d.sync(t)
+
+	restore := backup(t, srv)
+
+	d.reopen(t)
+	d.delete(t, rec.ID)
+	d.sync(t)
+
+	second := enter(t, srv, nil)
+	second.sync(t)
+	restore()
+
+	second.reopen(t)
+
+	if report := second.sync(t); report.Received != 0 || report.Sent != 1 || len(report.Conflicts) != 0 {
+		t.Errorf("Sync() = %+v, want only 1 sent", report)
+	}
+
+	third := enter(t, srv, nil)
+	third.sync(t)
+	checkTexts(t, map[string]string{}, second, third)
+}
+
+// backup запоминает состояние базы сервера и возвращает функцию, которая
+// восстанавливает её из этой копии.
+func backup(t *testing.T, srv *servertest.Server) (restore func()) {
+	t.Helper()
+
+	srv.Stop()
+	copyFile(t, srv.Database, srv.Database+".bak")
+	srv.Restart(t)
+
+	return func() {
+		t.Helper()
+
+		srv.Stop()
+
+		for _, suffix := range []string{"-wal", "-shm"} {
+			if err := os.Remove(srv.Database + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+		}
+
+		copyFile(t, srv.Database+".bak", srv.Database)
+		srv.Restart(t)
+	}
 }
 
 func copyFile(t *testing.T, from, to string) {
