@@ -1,0 +1,20 @@
+# Правила revive. Запуск: make lint.
+severity = "error"
+confidence = 0.8
+errorCode = 1
+
+# Документация у пакетов и у всего экспортированного.
+[rule.package-comments]
+[rule.exported]
+arguments = ["checkPrivateReceivers", "disableStutteringCheck"]
+
+[rule.context-as-argument]
+[rule.error-naming]
+[rule.error-strings]
+[rule.receiver-naming]
+[rule.redefines-builtin-id]
+[rule.superfluous-else]
+[rule.unexported-return]
+[rule.unreachable-code]
+[rule.unused-parameter]
+[rule.var-declaration]

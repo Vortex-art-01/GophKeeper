@@ -1,0 +1,18 @@
+# Модули с proto-файлами. Сторонние описания лежат в репозитории, поэтому для
+# генерации кода сеть не нужна.
+version: v2
+modules:
+  - path: api/proto
+  - path: api/third_party
+    lint:
+      ignore:
+        - api/third_party
+    breaking:
+      ignore:
+        - api/third_party
+lint:
+  use:
+    - STANDARD
+breaking:
+  use:
+    - FILE
